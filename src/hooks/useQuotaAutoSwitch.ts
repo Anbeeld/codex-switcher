@@ -13,6 +13,7 @@ import { usageAuthFailure } from "../lib/usageError";
 export function useQuotaAutoSwitch(options: {
   enabled: boolean;
   accounts: AccountWithUsage[];
+  candidateOrder: readonly string[];
   pool: AutoSwitchPool;
   blocked: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
@@ -51,6 +52,7 @@ export function useQuotaAutoSwitch(options: {
           cancelled: () => disposed || !latest.current.enabled || latest.current.blocked(),
           allowQuotaSwitch: Date.now() >= quotaCooldownUntil.current,
           pool: latest.current.pool,
+          candidateOrder: latest.current.candidateOrder,
           switchAccount: async (target, sourceId, reopen, reason) => {
             switchAttempted = true;
             setStatus(reason === "auth" ? "Sign-in unavailable. Switching accounts…" : "Quota exhausted. Switching accounts…");

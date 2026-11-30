@@ -40,6 +40,7 @@ interface AutoSwitchDependencies {
   invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   cancelled: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean, reason: SwitchReason) => Promise<void>;
+  candidateOrder: readonly string[];
   pool?: AutoSwitchPool;
   now?: () => number;
   allowQuotaSwitch?: boolean;
@@ -109,6 +110,7 @@ export async function checkQuotaAutoSwitch({
   invoke,
   cancelled,
   switchAccount,
+  candidateOrder,
   pool = new Map(),
   now = Date.now,
   allowQuotaSwitch = true,
@@ -136,10 +138,13 @@ export async function checkQuotaAutoSwitch({
   }
   if (cancelled()) return cancelledResult();
 
-  const index = accounts.findIndex((account) => account.id === active.id);
-  if (shouldSwitch && index < 0) return result("The active account changed. Checking again next minute.");
-  const candidates = (index < 0 ? accounts : [...accounts.slice(index + 1), ...accounts.slice(0, index)])
-    .filter((account) => account.auth_mode !== "api_key");
+  if (shouldSwitch && !accounts.some(account => account.id === active.id)) {
+    return result("The active account changed. Checking again next minute.");
+  }
+  const order = new Map(candidateOrder.map((id, index) => [id, index]));
+  const candidates = accounts
+    .filter(account => account.id !== active.id && account.auth_mode !== "api_key")
+    .sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
   const probe = recoveryProbe(candidates, pool, now());
 
   if (!shouldSwitch) {

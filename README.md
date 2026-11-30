@@ -189,10 +189,10 @@ is exhausted at 100% of either reported usage window. Accounts with available
 credits are still usable. Unknown quota and service outages leave the current
 account selected.
 
-Switcher checks saved ChatGPT accounts in order, starting after the current
-account and wrapping around. It verifies capacity before switching and skips
-API-key accounts. It rechecks the source before acting so a manual switch,
-quota reset, or restored sign-in cancels the automatic decision. Logins that
+Switcher uses the saved sort setting from **Other Accounts**. It starts at the
+top of the sorted list and picks the first ChatGPT account with confirmed
+capacity. It skips API-key accounts and rechecks the source before acting so a
+manual switch, quota reset, or restored sign-in cancels the decision. Logins that
 need renewal are excluded from auto-switch. Other failed accounts are checked
 with increasing delays and rejoin when a passive usage check succeeds. Automatic
 checks never refresh OAuth credentials, and saved accounts remain available for

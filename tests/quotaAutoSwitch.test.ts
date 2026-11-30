@@ -26,6 +26,7 @@ test("only confirmed exhausted quota triggers; unknown values and credits remain
 
 function fixture(options: {
   quotas?: Record<string, UsageInfo>;
+  candidateOrder?: string[];
   sourceUsage?: (index: number) => UsageInfo;
   usageErrors?: Record<string, string | Error>;
   activeId?: string;
@@ -84,6 +85,8 @@ function fixture(options: {
     pool,
     now: () => now,
     allowQuotaSwitch: options.allowQuotaSwitch,
+    candidateOrder: (options.candidateOrder ?? ["source", "api", "bad", "next", "before"])
+      .filter(id => id !== (options.activeId ?? "source")),
     cancelled: () => !!options.cancel || cancelled,
     switchAccount: async (target, source, reopen) => {
       if (options.fail) throw new Error("Close failed");
@@ -93,11 +96,12 @@ function fixture(options: {
   return { run, calls, switched, setTime: (time: number) => { now = time; } };
 }
 
-test("checks fresh quota, skips API keys and failed requests, selects next saved account", async () => {
+test("checks fresh quota in list order and skips API keys and failed requests", async () => {
   const f = fixture({ running: true });
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.switched, ["source->next:true"]);
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
+  assert.ok(f.calls.indexOf("get_usage:bad") < f.calls.indexOf("get_usage:next"));
   assert.ok(!f.calls.includes("get_usage:api"));
 });
 
@@ -270,11 +274,20 @@ test("auth failover stops if the source changes or the check is cancelled", asyn
   }
 });
 
-test("wraps saved order and switches without reopening when Codex is closed", async () => {
-  const f = fixture({ quotas: { next: usage(0, 100) } });
+test("starts at the top of the sorted list and switches without reopening when Codex is closed", async () => {
+  const f = fixture({ candidateOrder: ["before", "next"] });
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.switched, ["source->before:false"]);
+  assert.ok(!f.calls.includes("get_usage:next"));
   assert.ok(!f.calls.includes("get_codex_reopen_info:"));
+});
+
+test("tries accounts missing from the sorted list in saved order after ranked accounts", async () => {
+  const f = fixture({ candidateOrder: ["next"], quotas: { next: usage(0, 100) } });
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->before:false"]);
+  assert.ok(f.calls.indexOf("get_usage:next") < f.calls.indexOf("get_usage:before"));
+  assert.ok(!f.calls.includes("get_usage:bad"));
 });
 
 test("no capacity, unknown quota, source changes, resets, disabling and unsupported desktops never switch", async () => {
