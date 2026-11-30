@@ -156,7 +156,16 @@ fn close_codex_processes_blocking(
                 .map(|(pids, _)| pids)
                 .map_err(|e| e.to_string())
         },
-        desktop_reopen::capture_desktops,
+        |pids| {
+            let desktops = desktop_reopen::capture_desktops(pids)?;
+            #[cfg(windows)]
+            let desktops = if reopen_desktop && force_close {
+                desktop_reopen::with_window_placements(desktops)
+            } else {
+                desktops
+            };
+            Ok(desktops)
+        },
         terminate_codex_processes,
     )
 }
