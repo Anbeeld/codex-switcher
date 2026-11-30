@@ -131,6 +131,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
+        assert.equal(args?.recoverGoals, true);
         return undefined as T;
       }
       if (command === "resume_codex_session_recovery") {

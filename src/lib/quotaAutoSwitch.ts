@@ -135,7 +135,7 @@ export async function runAutomaticDesktopSwitch(options: {
       },
       async (token) => {
         try {
-          await invoke("reopen_closed_codex_desktop", { token });
+          await invoke("reopen_closed_codex_desktop", { token, recoverGoals: preparedRecoveryCount > 0 });
           reopened = true;
           showToast("Account switched. Codex desktop reopened.");
         } catch (err) {
