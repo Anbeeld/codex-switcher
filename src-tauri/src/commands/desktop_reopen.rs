@@ -307,7 +307,7 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
             &expected,
             Duration::from_secs(20),
             || {
-                let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+                let pids = super::find_codex_processes().map_err(|e| e.to_string())?.desktop_pids;
                 Ok(capture_desktops(&pids)?.into_iter().map(|desktop| desktop.target).collect())
             },
         );
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     #[ignore = "Read-only inspection of live desktop processes; run explicitly"]
     fn inspect_live_desktop_targets() {
-        let (pids, _) = super::super::find_codex_processes().unwrap();
+        let pids = super::super::find_codex_processes().unwrap().desktop_pids;
         let desktops = capture_desktops(&pids).unwrap();
         for desktop in &desktops {
             println!("Desktop PID {}: {:?}", desktop.pid, desktop.target);
