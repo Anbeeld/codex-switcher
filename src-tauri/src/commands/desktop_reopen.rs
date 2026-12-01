@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[path = "windows_window_placement.rs"]
 mod windows_window_placement;
 #[cfg(windows)]
-use windows_window_placement::WindowPlacement;
+use windows_window_placement::{restore_windows, WindowPlacement, WindowProcess};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DesktopTarget {
@@ -25,6 +25,8 @@ pub(super) struct CapturedDesktop {
     target: DesktopTarget,
     #[cfg(windows)]
     window_placement: Option<WindowPlacement>,
+    #[cfg(windows)]
+    windows_executable: String,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -35,6 +37,8 @@ impl CapturedDesktop {
             target,
             #[cfg(windows)]
             window_placement: None,
+            #[cfg(windows)]
+            windows_executable: String::new(),
         }
     }
 }
@@ -136,10 +140,12 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                             || parent.join("resources/app").is_dir()
                     });
                     (executable.is_file() && has_desktop_resources)
-                        .then_some(DesktopTarget::WindowsExecutable(path))
+                        .then(|| DesktopTarget::WindowsExecutable(path.clone()))
                 };
                 if let Some(target) = target {
-                    desktops.push(CapturedDesktop::new(process.process_id, target));
+                    let mut desktop = CapturedDesktop::new(process.process_id, target);
+                    desktop.windows_executable = path;
+                    desktops.push(desktop);
                 }
             }
         }
@@ -153,7 +159,9 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
 #[cfg(windows)]
 pub(super) fn with_window_placements(mut desktops: Vec<CapturedDesktop>) -> Vec<CapturedDesktop> {
     for desktop in &mut desktops {
-        desktop.window_placement = WindowPlacement::capture(desktop.pid);
+        desktop.window_placement = WindowProcess::open(desktop.pid, &desktop.windows_executable)
+            .ok()
+            .and_then(|process| process.capture());
     }
     desktops
 }
@@ -353,17 +361,25 @@ pub async fn reopen_closed_codex_desktop(
 
 #[cfg(windows)]
 fn restore_window_placements(desktops: &[CapturedDesktop], running: &[CapturedDesktop]) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    for desktop in desktops {
-        if let Some(placement) = desktop.window_placement {
-            if let Some(reopened) = running
-                .iter()
-                .find(|reopened| reopened.target == desktop.target && reopened.pid != desktop.pid)
-            {
-                // The desktop already reopened successfully even if placement fails.
-                let _ = placement.restore(reopened.pid, deadline);
+    let placements = desktops.iter().filter_map(|desktop| {
+        let placement = desktop.window_placement?;
+        let reopened = running
+            .iter()
+            .find(|reopened| reopened.target == desktop.target)?;
+        match WindowProcess::open(reopened.pid, &reopened.windows_executable) {
+            Ok(process) => Some((process, placement)),
+            Err(error) => {
+                eprintln!("Could not identify the reopened Codex window process: {error}");
+                None
             }
         }
+    });
+    let pending = restore_windows(
+        placements.collect(),
+        Instant::now() + Duration::from_secs(5),
+    );
+    for pid in pending {
+        eprintln!("Could not confirm restored Codex window placement for PID {pid}");
     }
 }
 
