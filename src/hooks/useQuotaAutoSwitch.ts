@@ -40,7 +40,9 @@ export function useQuotaAutoSwitch(options: {
       try {
         const result = await checkQuotaAutoSwitch({
           invoke: async <T,>(command: string, args?: Record<string, unknown>) => {
-            // Only read commands use this timeout; account switching must finish.
+            // Usage can wait for a serialized credential renewal. The backend
+            // bounds OAuth and the usage request separately.
+            if (command === "get_usage") return invokeBackend<T>(command, args);
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
               return await Promise.race([
