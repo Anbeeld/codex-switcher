@@ -41,6 +41,7 @@ interface AutoSwitchDependencies {
   cancelled: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean, reason: SwitchReason) => Promise<void>;
   candidateOrder: readonly string[];
+  excludedAccountIds?: ReadonlySet<string>;
   pool?: AutoSwitchPool;
   now?: () => number;
   allowQuotaSwitch?: boolean;
@@ -93,6 +94,14 @@ export function observeAccountUsage(pool: AutoSwitchPool, account: AccountInfo, 
   recordAccountStatus(pool, account, status, now);
 }
 
+export function pruneAutoSwitchPool(pool: AutoSwitchPool, accountIds: ReadonlySet<string>, excludedAccountIds?: ReadonlySet<string>) {
+  for (const [id, record] of pool) {
+    // Opted-out accounts no longer get recovery probes. Let ordinary card
+    // polling retry temporary failures without retrying revoked credentials.
+    if (!accountIds.has(id) || (record.status === "retry" && excludedAccountIds?.has(id))) pool.delete(id);
+  }
+}
+
 function recoveryProbe(accounts: AccountInfo[], pool: AutoSwitchPool, now: number) {
   let probe: AccountInfo | undefined;
   let earliestRetry = Infinity;
@@ -111,6 +120,7 @@ export async function checkQuotaAutoSwitch({
   cancelled,
   switchAccount,
   candidateOrder,
+  excludedAccountIds,
   pool = new Map(),
   now = Date.now,
   allowQuotaSwitch = true,
@@ -128,7 +138,7 @@ export async function checkQuotaAutoSwitch({
   const authFailed = sourceStatus === "terminal" || sourceStatus === "recoverable";
   const shouldSwitch = authFailed || (sourceStatus === "exhausted" && allowQuotaSwitch);
   const hasDueProbe = [...pool].some(([id, record]) =>
-    id !== active.id && record.status === "retry" && record.retryAt <= now()
+    id !== active.id && !excludedAccountIds?.has(id) && record.status === "retry" && record.retryAt <= now()
   );
   let accounts: AccountInfo[];
   if (shouldSwitch || hasDueProbe) {
@@ -143,7 +153,7 @@ export async function checkQuotaAutoSwitch({
   }
   const order = new Map(candidateOrder.map((id, index) => [id, index]));
   const candidates = accounts
-    .filter(account => account.id !== active.id && account.auth_mode !== "api_key")
+    .filter(account => account.id !== active.id && account.auth_mode !== "api_key" && !excludedAccountIds?.has(account.id))
     .sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
   const probe = recoveryProbe(candidates, pool, now());
 

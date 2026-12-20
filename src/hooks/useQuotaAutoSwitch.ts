@@ -6,6 +6,7 @@ import {
   AUTO_SWITCH_INTERVAL_MS,
   checkQuotaAutoSwitch,
   observeAccountUsage,
+  pruneAutoSwitchPool,
   type AutoSwitchPool,
 } from "../lib/quotaAutoSwitch";
 import { usageAuthFailure } from "../lib/usageError";
@@ -14,6 +15,7 @@ export function useQuotaAutoSwitch(options: {
   enabled: boolean;
   accounts: AccountWithUsage[];
   candidateOrder: readonly string[];
+  excludedAccountIds?: ReadonlySet<string>;
   pool: AutoSwitchPool;
   blocked: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
@@ -55,6 +57,7 @@ export function useQuotaAutoSwitch(options: {
           allowQuotaSwitch: Date.now() >= quotaCooldownUntil.current,
           pool: latest.current.pool,
           candidateOrder: latest.current.candidateOrder,
+          excludedAccountIds: latest.current.excludedAccountIds,
           switchAccount: async (target, sourceId, reopen, reason) => {
             switchAttempted = true;
             setStatus(reason === "auth" ? "Sign-in unavailable. Switching accounts…" : "Quota exhausted. Switching accounts…");
@@ -104,11 +107,9 @@ export function useQuotaAutoSwitch(options: {
       }
     }
     lastUsage.current = usageByAccount;
-    for (const id of options.pool.keys()) {
-      if (!accountIds.has(id)) options.pool.delete(id);
-    }
+    pruneAutoSwitchPool(options.pool, accountIds, options.excludedAccountIds);
     if (checkActiveAccount) void checkNow.current?.();
-  }, [options.accounts, options.enabled, options.pool]);
+  }, [options.accounts, options.enabled, options.pool, options.excludedAccountIds]);
 
   return { busy, inFlight, status };
 }

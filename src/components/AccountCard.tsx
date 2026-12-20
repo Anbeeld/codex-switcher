@@ -26,6 +26,16 @@ interface AccountCardProps {
   autoWarmupManagedByAll?: boolean;
   autoWarmupLabel?: string;
   onToggleAutoWarmup?: () => void;
+  autoSwitchIncluded?: boolean;
+  onToggleAutoSwitch?: (accountId: string) => void;
+}
+
+function toggleButtonClass(enabled: boolean) {
+  return `px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+    enabled
+      ? "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300"
+      : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
+  } disabled:opacity-60`;
 }
 
 function formatLastRefresh(date: Date | null): string {
@@ -113,6 +123,8 @@ export function AccountCard({
   autoWarmupManagedByAll = false,
   autoWarmupLabel,
   onToggleAutoWarmup,
+  autoSwitchIncluded = true,
+  onToggleAutoSwitch,
 }: AccountCardProps) {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(
@@ -221,6 +233,7 @@ export function AccountCard({
     account.auth_mode === "chat_g_p_t" && account.plan_type?.toLowerCase() !== "free";
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
   const compactResetCredits = !account.is_active;
+  const showAutoSwitch = onToggleAutoSwitch && account.auth_mode === "chat_g_p_t";
   const hasResetCredits = getResetCreditsDisplayCount(resetCredits) > 0;
 
   const loadResetCredits = useCallback(async () => {
@@ -283,7 +296,7 @@ export function AccountCard({
 
   return (
     <div
-      className={`relative rounded-xl border p-5 transition-all duration-200 ${
+      className={`@container relative rounded-xl border p-5 transition-all duration-200 ${
         account.is_active
           ? "bg-white dark:bg-gray-900 border-emerald-400 shadow-sm"
           : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600"
@@ -414,7 +427,9 @@ export function AccountCard({
       </div>
 
       {/* Actions */}
-      <div className="flex gap-2 mt-3">
+      <div className={`flex gap-2 mt-3 ${
+        showAutoSwitch ? "flex-wrap @max-[430px]:gap-1 @max-[430px]:[&>button]:px-1 @max-[310px]:gap-0.5" : ""
+      }`}>
         {account.is_active ? (
           <button
             disabled
@@ -459,11 +474,7 @@ export function AccountCard({
           <button
             onClick={onToggleAutoWarmup}
             disabled={autoWarmupManagedByAll}
-            className={`px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-              autoWarmupEnabled
-                ? "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300"
-                : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
-            } disabled:opacity-60`}
+            className={toggleButtonClass(autoWarmupEnabled)}
             title={
               autoWarmupManagedByAll
                 ? "Auto warm-up is enabled for all accounts"
@@ -475,6 +486,21 @@ export function AccountCard({
             <span className="flex items-center gap-1">
               <span>♻</span>
               <span>{autoWarmupLabel ?? (autoWarmupEnabled ? "on" : "off")}</span>
+            </span>
+          </button>
+        )}
+        {showAutoSwitch && (
+          <button
+            onClick={() => onToggleAutoSwitch(account.id)}
+            disabled={switchDisabled}
+            className={toggleButtonClass(autoSwitchIncluded)}
+            title="Include this account in automatic switching"
+            aria-label="Include this account in automatic switching"
+            aria-pressed={autoSwitchIncluded}
+          >
+            <span className="flex items-center gap-1">
+              <span>🔀</span>
+              <span>{autoSwitchIncluded ? "on" : "off"}</span>
             </span>
           </button>
         )}

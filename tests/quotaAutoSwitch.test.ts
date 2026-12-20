@@ -4,6 +4,7 @@ import {
   automaticUsageAccounts,
   checkQuotaAutoSwitch,
   observeAccountUsage,
+  pruneAutoSwitchPool,
   type AutoSwitchPool,
   quotaState,
   readAutoSwitchEnabled,
@@ -27,6 +28,7 @@ test("only confirmed exhausted quota triggers; unknown values and credits remain
 function fixture(options: {
   quotas?: Record<string, UsageInfo>;
   candidateOrder?: string[];
+  excludedAccountIds?: ReadonlySet<string>;
   sourceUsage?: (index: number) => UsageInfo;
   usageErrors?: Record<string, string | Error>;
   activeId?: string;
@@ -85,6 +87,7 @@ function fixture(options: {
     pool,
     now: () => now,
     allowQuotaSwitch: options.allowQuotaSwitch,
+    excludedAccountIds: options.excludedAccountIds,
     candidateOrder: (options.candidateOrder ?? ["source", "api", "bad", "next", "before"])
       .filter(id => id !== (options.activeId ?? "source")),
     cancelled: () => !!options.cancel || cancelled,
@@ -103,6 +106,50 @@ test("checks fresh quota in list order and skips API keys and failed requests", 
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
   assert.ok(f.calls.indexOf("get_usage:bad") < f.calls.indexOf("get_usage:next"));
   assert.ok(!f.calls.includes("get_usage:api"));
+});
+
+test("quota and sign-in checks monitor an opted-out source but skip opted-out destinations", async () => {
+  for (const source of [usage(100), usage(null, null, { error: "API error: 401 Unauthorized" })]) {
+    const f = fixture({
+      quotas: { source },
+      excludedAccountIds: new Set(["source", "next"]),
+    });
+    assert.equal((await f.run()).switched, true);
+    assert.deepEqual(f.switched, ["source->before:false"]);
+    assert.ok(!f.calls.includes("get_usage:next"));
+  }
+});
+
+test("excluding all destinations also prevents fallback to unranked accounts", async () => {
+  const f = fixture({ candidateOrder: ["next"], excludedAccountIds: new Set(["next", "before", "bad"]) });
+  assert.equal((await f.run()).switched, false);
+  assert.deepEqual(f.calls, ["get_active_account_info:", "get_usage:source", "list_accounts:"]);
+});
+
+test("opted-out accounts cannot return via a due recovery probe", async () => {
+  const excludedAccountIds = new Set(["before", "bad"]);
+  const quotas = { next: usage(null, null, { error: "API error: 503 Service Unavailable" }) };
+  const f = fixture({ quotas, excludedAccountIds });
+  assert.equal((await f.run()).switched, false);
+  excludedAccountIds.add("next");
+  quotas.next = usage(0);
+  f.setTime(120_000);
+  f.calls.length = 0;
+  assert.equal((await f.run()).switched, false);
+  assert.ok(!f.calls.includes("get_usage:next"));
+  excludedAccountIds.delete("next");
+  assert.equal((await f.run()).switched, true);
+});
+
+test("opting out releases temporary failures to ordinary card polling but keeps terminal failures blocked", () => {
+  const pool: AutoSwitchPool = new Map();
+  const accounts = [account("temporary"), account("revoked"), account("other")];
+  const unavailable = usage(null, null, { error: "API error: 503 Service Unavailable" });
+  observeAccountUsage(pool, accounts[0], unavailable, 0);
+  observeAccountUsage(pool, accounts[1], usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }), 0);
+  observeAccountUsage(pool, accounts[2], unavailable, 0);
+  pruneAutoSwitchPool(pool, new Set(accounts.map(a => a.id)), new Set(["temporary", "revoked"]));
+  assert.deepEqual(automaticUsageAccounts(accounts, pool), [accounts[0]]);
 });
 
 test("a revoked active login switches immediately to the next eligible account", async () => {
