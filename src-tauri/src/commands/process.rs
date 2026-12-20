@@ -201,6 +201,74 @@ fn close_codex_processes_with(
     Ok(terminate(&pids, desktops, force_close))
 }
 
+#[cfg(windows)]
+fn terminate_codex_processes(
+    pids: &[u32],
+    desktops: Vec<desktop_reopen::CapturedDesktop>,
+    force_close: bool,
+) -> KillCodexProcessesResult {
+    terminate_windows_desktops(
+        pids,
+        desktops,
+        force_close,
+        |pid, force| {
+            let mut command = Command::new("taskkill");
+            command.creation_flags(CREATE_NO_WINDOW);
+            if force {
+                command.arg("/F");
+            }
+            command
+                .args(["/T", "/PID", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+        },
+        read_windows_codex_processes,
+        Duration::from_secs(8),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn terminate_windows_desktops(
+    pids: &[u32],
+    desktops: Vec<desktop_reopen::CapturedDesktop>,
+    force_close: bool,
+    mut taskkill: impl FnMut(u32, bool) -> bool,
+    mut snapshot: impl FnMut() -> anyhow::Result<Vec<WindowsCodexProcess>>,
+    timeout: Duration,
+) -> KillCodexProcessesResult {
+    for &pid in pids {
+        // taskkill reports on the whole tree. Even a failed request can close the root.
+        let _ = taskkill(pid, force_close);
+    }
+
+    let started = Instant::now();
+    let mut failed_pids = pids.to_vec();
+    while !failed_pids.is_empty() {
+        // A closing root can lose its window and helpers before its PID exits.
+        // Only a complete snapshot can confirm exit, even for a forced close.
+        if let Ok(processes) = snapshot() {
+            failed_pids.retain(|pid| processes.iter().any(|p| p.process_id == *pid));
+        }
+        if failed_pids.is_empty() || started.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let killed_pids: Vec<_> = pids
+        .iter()
+        .copied()
+        .filter(|pid| !failed_pids.contains(pid))
+        .collect();
+    let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
+    KillCodexProcessesResult {
+        targeted_count: pids.len(),
+        killed_pids,
+        failed_pids,
+        reopen_token,
+    }
+}
+
+#[cfg(unix)]
 fn terminate_codex_processes(
     pids: &[u32],
     desktops: Vec<desktop_reopen::CapturedDesktop>,
@@ -213,14 +281,9 @@ fn terminate_codex_processes(
     #[cfg(target_os = "macos")]
     let mut admin_targets: Vec<u32> = Vec::new();
 
-    #[cfg(unix)]
     let snapshot = read_unix_process_snapshot();
 
-    #[cfg(unix)]
     let targets = expand_process_targets(pids, snapshot.as_ref());
-
-    #[cfg(windows)]
-    let targets = expand_process_targets(pids);
 
     #[cfg(target_os = "macos")]
     let current_uid = current_unix_uid();
@@ -370,11 +433,6 @@ pub(super) fn recovery_process_targets() -> Result<HashSet<u32>, String> {
     Ok(targets)
 }
 
-#[cfg(windows)]
-fn expand_process_targets(root_pids: &[u32]) -> Vec<u32> {
-    root_pids.to_vec()
-}
-
 #[cfg(unix)]
 fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
     let output = Command::new("ps")
@@ -418,35 +476,15 @@ fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
     })
 }
 
+#[cfg(unix)]
 fn close_process(pid: u32, force: bool) -> bool {
-    #[cfg(unix)]
-    {
-        let killed = Command::new("/bin/kill")
-            .arg(if force { "-9" } else { "-TERM" })
-            .arg(pid.to_string())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        return killed || !process_exists(pid);
-    }
-
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("taskkill");
-        command.creation_flags(CREATE_NO_WINDOW);
-        if force {
-            command.arg("/F");
-        }
-        let killed = command
-            .args(["/T", "/PID", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        return killed || !process_exists(pid);
-    }
-
-    #[allow(unreachable_code)]
-    false
+    let killed = Command::new("/bin/kill")
+        .arg(if force { "-9" } else { "-TERM" })
+        .arg(pid.to_string())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    killed || !process_exists(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -483,6 +521,7 @@ fn request_macos_codex_quit() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     let started = Instant::now();
     while pids.iter().any(|pid| process_exists(*pid)) && started.elapsed() < timeout {
@@ -508,35 +547,20 @@ fn current_unix_uid() -> Option<u32> {
         })
 }
 
+#[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        return Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .args(["-o", "pid="])
-            .output()
-            .map(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .split_whitespace()
-                        .any(|value| value == pid.to_string())
-            })
-            .unwrap_or(false);
-    }
-
-    #[cfg(windows)]
-    {
-        return Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(false);
-    }
-
-    #[allow(unreachable_code)]
-    false
+    Command::new("ps")
+        .arg("-p")
+        .arg(pid.to_string())
+        .args(["-o", "pid="])
+        .output()
+        .map(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|value| value == pid.to_string())
+        })
+        .unwrap_or(false)
 }
 
 /// Find all running codex processes. Returns (active_pids, background_count)
@@ -1323,6 +1347,55 @@ mod tests {
     }
 
     #[test]
+    fn windows_failed_force_close_captures_desktop_after_delayed_exit() {
+        let mut probes = 0;
+        let result = super::terminate_windows_desktops(
+            &[101],
+            vec![super::desktop_reopen::test_captured_desktop(101)],
+            true,
+            |pid, force| {
+                assert_eq!(pid, 101);
+                assert!(force);
+                false
+            },
+            || {
+                probes += 1;
+                Ok(if probes == 1 {
+                    vec![windows_process("Codex.exe", 101, 0, "", "", "")]
+                } else {
+                    vec![]
+                })
+            },
+            super::Duration::from_secs(8),
+        );
+        assert_eq!(probes, 2);
+        assert_eq!(result.killed_pids, vec![101]);
+        assert!(result.failed_pids.is_empty());
+        assert!(result.reopen_token.is_some());
+    }
+
+    #[test]
+    fn windows_successful_force_close_requires_verified_exit() {
+        for snapshot in [
+            Ok(vec![windows_process("Codex.exe", 101, 0, "", "", "")]),
+            Err(anyhow::anyhow!("snapshot failed")),
+        ] {
+            let mut snapshot = Some(snapshot);
+            let result = super::terminate_windows_desktops(
+                &[101],
+                vec![super::desktop_reopen::test_captured_desktop(101)],
+                true,
+                |_, _| true,
+                || snapshot.take().unwrap(),
+                super::Duration::ZERO,
+            );
+            assert!(result.killed_pids.is_empty());
+            assert_eq!(result.failed_pids, vec![101]);
+            assert!(result.reopen_token.is_none());
+        }
+    }
+
+    #[test]
     fn automatic_close_rejects_mixed_desktop_and_terminal_sessions_before_termination() {
         let mut terminated = false;
         let err = super::close_codex_processes_with(
@@ -1791,7 +1864,8 @@ mod native_parity_tests {
             let same = fields(&native) == fields(&powershell)
                 && classify_windows_codex_processes(&native)
                     == classify_windows_codex_processes(&powershell)
-                && windows_auth_process_running(&native) == windows_auth_process_running(&powershell);
+                && windows_auth_process_running(&native)
+                    == windows_auth_process_running(&powershell);
             if same {
                 let (active, _) = classify_windows_codex_processes(&native);
                 assert!(

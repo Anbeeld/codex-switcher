@@ -410,3 +410,77 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     "cancel_codex_session_recovery",
   ]);
 });
+
+function desktopFailureFixture() {
+  const events: string[] = [];
+  const messages: string[] = [];
+  const failure = new Error("switch rejected");
+  const options: Parameters<typeof runAutomaticDesktopSwitch>[0] = {
+    accountId: "next",
+    sourceId: "source",
+    forceClose: true,
+    autoResumeSessions: false,
+    isAutoSwitchEnabled: () => true,
+    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      events.push(command);
+      if (command === "get_active_account_info") return account("source") as T;
+      if (command === "prepare_codex_session_recovery") return 1 as T;
+      if (command === "cancel_codex_session_recovery") return undefined as T;
+      if (command === "reopen_closed_codex_desktop") {
+        events.push(`${args?.token}:${args?.recoverGoals}`);
+        return undefined as T;
+      }
+      throw new Error(command);
+    },
+    closeProcesses: async () => {
+      events.push("close");
+      return { processInfo: { count: 0, background_count: 0, can_switch: true, pids: [] }, reopenToken: "desktop" };
+    },
+    switchAccount: async () => { events.push("switch"); throw failure; },
+    onRecoveryStateChange: () => { events.push("state"); },
+    showToast: (message, isError) => { if (isError) messages.push(message); },
+    formatError: String,
+  };
+  return { options, events, messages, failure };
+}
+
+test("automatic switch rejection reopens only the desktop and propagates the failure", async () => {
+  for (const autoResumeSessions of [false, true]) {
+    const { options, events, messages, failure } = desktopFailureFixture();
+    await assert.rejects(runAutomaticDesktopSwitch({ ...options, autoResumeSessions }), err => err === failure);
+    assert.deepEqual(events, [
+      "get_active_account_info",
+      ...(autoResumeSessions ? ["prepare_codex_session_recovery"] : []),
+      "close", "get_active_account_info", "switch",
+      ...(autoResumeSessions ? ["cancel_codex_session_recovery"] : []),
+      "reopen_closed_codex_desktop", "desktop:false",
+    ]);
+    assert.match(messages[0], /switch rejected.*desktop reopened/);
+  }
+});
+
+test("failed desktop recovery preserves the switch error and never retries a consumed ticket", async () => {
+  for (const switched of [false, true]) {
+    const { options, events, messages, failure } = desktopFailureFixture();
+    const invoke = options.invoke;
+    options.invoke = async <T>(command: string, args?: Record<string, unknown>) => {
+      const result = await invoke<T>(command, args);
+      if (command === "reopen_closed_codex_desktop") throw new Error("launch failed");
+      return result;
+    };
+    if (switched) options.switchAccount = async () => {};
+    await assert.rejects(runAutomaticDesktopSwitch(options), err =>
+      switched ? String(err).includes("did not reopen") : err === failure);
+    assert.equal(events.filter(event => event === "reopen_closed_codex_desktop").length, 1);
+    assert.match(messages[0], switched ? /launch failed/ : /switch rejected.*launch failed/);
+  }
+});
+
+test("automatic recovery requires a verified close and a desktop ticket", async () => {
+  for (const processInfo of [null, { count: 0, background_count: 0, can_switch: true, pids: [] }]) {
+    const { options, events } = desktopFailureFixture();
+    options.closeProcesses = async () => ({ processInfo, reopenToken: processInfo ? null : "desktop" });
+    await assert.rejects(runAutomaticDesktopSwitch(options), /no account switch was made/);
+    assert.deepEqual(events, ["get_active_account_info"]);
+  }
+});

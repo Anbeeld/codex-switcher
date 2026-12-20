@@ -246,6 +246,7 @@ export async function runAutomaticDesktopSwitch(options: {
   } = options;
   let preparedRecoveryCount = 0;
   let reopened = false;
+  let pendingReopenToken: string | null = null;
   try {
     const current = await invoke<AccountInfo | null>("get_active_account_info");
     if (current?.id !== sourceId) throw new Error("The active account changed before closing Codex");
@@ -260,6 +261,7 @@ export async function runAutomaticDesktopSwitch(options: {
     if (!result.reopenToken) {
       throw new Error("Codex closed, but no desktop reopen token was captured; no account switch was made");
     }
+    pendingReopenToken = result.reopenToken;
     await finishForceClose(
       { canSwitch: true, reopenToken: result.reopenToken },
       async () => {
@@ -269,6 +271,8 @@ export async function runAutomaticDesktopSwitch(options: {
         showToast(`Switched account after ${forceClose ? "force closing" : "closing"} Codex.`);
       },
       async (token) => {
+        // The backend consumes the ticket even if the launch fails.
+        pendingReopenToken = null;
         try {
           await invoke("reopen_closed_codex_desktop", { token, recoverGoals: preparedRecoveryCount > 0 });
           reopened = true;
@@ -292,10 +296,23 @@ export async function runAutomaticDesktopSwitch(options: {
     });
     if (!reopened) throw new Error("Account switched, but Codex did not reopen; open Codex manually");
   } catch (err) {
+    let message = `Switch failed after closing Codex: ${formatError(err)}`;
     if (preparedRecoveryCount > 0) {
-      await invoke("cancel_codex_session_recovery").catch(() => undefined);
+      try {
+        await invoke("cancel_codex_session_recovery");
+      } catch (cancelError) {
+        message += ` Could not cancel session recovery: ${formatError(cancelError)}`;
+      }
     }
-    showToast(`Switch failed after closing Codex: ${formatError(err)}`, true);
+    if (pendingReopenToken) {
+      try {
+        await invoke("reopen_closed_codex_desktop", { token: pendingReopenToken, recoverGoals: false });
+        message += " Codex desktop reopened. Check the active account before continuing.";
+      } catch (reopenError) {
+        message += ` Reopening failed: ${formatError(reopenError)}`;
+      }
+    }
+    showToast(message, true);
     throw err;
   }
 }
