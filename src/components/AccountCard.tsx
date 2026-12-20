@@ -492,14 +492,11 @@ export function AccountCard({
             onClick={() => onToggleAutoSwitch(account.id)}
             disabled={switchDisabled}
             className={toggleButtonClass(autoSwitchIncluded)}
-            title="Include this account in automatic switching"
+            title={`Automatic switching for this account is ${autoSwitchIncluded ? "on" : "off"}`}
             aria-label="Include this account in automatic switching"
             aria-pressed={autoSwitchIncluded}
           >
-            <span className="flex items-center gap-1">
-              <span>🔀</span>
-              <span>{autoSwitchIncluded ? "on" : "off"}</span>
-            </span>
+            🔀
           </button>
         )}
         <button
