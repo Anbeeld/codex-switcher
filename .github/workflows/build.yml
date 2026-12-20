@@ -2,23 +2,39 @@ name: Build & Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version tag (e.g., v1.0.0)'
-        required: true
-        type: string
-      release_note:
-        description: 'Short release note shown in the update prompt'
-        required: true
-        type: string
+
+permissions:
+  contents: write
 
 jobs:
-  publish:
-    permissions:
-      contents: write
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create or resume draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_SHA:0:7}-$GITHUB_RUN_ID"
+          if existing=$(gh release view "$tag" --json databaseId,isDraft); then
+            # A rerun can resume a failed build, but must not replace published assets.
+            id=$(jq -r 'select(.isDraft) | .databaseId' <<< "$existing")
+          else
+            git log -1 --format=format:%b "$GITHUB_SHA" > "$RUNNER_TEMP/body.txt"
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
+              -f name="${GITHUB_SHA:0:7}" -F body=@"$RUNNER_TEMP/body.txt" -F draft=true --jq .id)
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.release_id != ''
     strategy:
       fail-fast: false
       matrix:
@@ -68,50 +84,43 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      - name: Determine tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Determine release note
-        id: release_note
+      - name: Refuse to overwrite published assets on a matrix rerun
         shell: bash
         env:
-          INPUT_RELEASE_NOTE: ${{ inputs.release_note }}
-          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            note="$INPUT_RELEASE_NOTE"
-          else
-            remote_tag_ref="refs/release-tags/$RELEASE_TAG"
-            git fetch --force --no-tags origin "refs/tags/$RELEASE_TAG:$remote_tag_ref"
-            note="$(git for-each-ref --format='%(contents)' "$remote_tag_ref")"
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .draft)
+          if [[ "$draft" != true ]]; then
+            echo "::error::Release $RELEASE_ID is no longer a draft"
+            exit 1
           fi
-          {
-            echo 'note<<RELEASE_NOTE_EOF'
-            echo "$note"
-            echo 'RELEASE_NOTE_EOF'
-          } >> "$GITHUB_OUTPUT"
 
-      - name: Build and release
+      - name: Build and upload to draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ steps.tag.outputs.tag }}
-          releaseName: ${{ steps.tag.outputs.tag }}
-          releaseBody: ${{ steps.release_note.outputs.note }}
-          generateReleaseNotes: true
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
-          updaterJsonKeepUniversal: true
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: false
           retryAttempts: 3
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --no-sign
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all nine binaries and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          release="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          gh api "$release" | jq -e '
+            .draft and
+            ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names |
+              ($names | length) == 9 and
+              all(["_aarch64.dmg", "_x64.dmg", "_aarch64.app.tar.gz", "_x64.app.tar.gz",
+                   ".rpm", ".deb", ".AppImage", "-setup.exe", ".msi"][];
+                  . as $suffix | any($names[]; endswith($suffix))))'
+          gh api "$release" --method PATCH -F draft=false --jq .html_url
