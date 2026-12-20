@@ -33,8 +33,8 @@ interface AccountCardProps {
 function toggleButtonClass(enabled: boolean) {
   return `px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
     enabled
-      ? "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300"
-      : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
+      ? "bg-emerald-50 dark:bg-emerald-900/20 enabled:hover:bg-emerald-100 dark:enabled:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300"
+      : "bg-gray-100 dark:bg-gray-800 enabled:hover:bg-gray-200 dark:enabled:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
   } disabled:opacity-60`;
 }
 
@@ -296,7 +296,7 @@ export function AccountCard({
 
   return (
     <div
-      className={`@container relative rounded-xl border p-5 transition-all duration-200 ${
+      className={`relative rounded-xl border p-5 transition-all duration-200 ${
         account.is_active
           ? "bg-white dark:bg-gray-900 border-emerald-400 shadow-sm"
           : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600"
@@ -427,9 +427,7 @@ export function AccountCard({
       </div>
 
       {/* Actions */}
-      <div className={`flex gap-2 mt-3 ${
-        showAutoSwitch ? "flex-wrap @max-[430px]:gap-1 @max-[430px]:[&>button]:px-1 @max-[310px]:gap-0.5" : ""
-      }`}>
+      <div className={`flex gap-2 mt-3 ${showAutoSwitch ? "flex-wrap" : ""}`}>
         {account.is_active ? (
           <button
             disabled
