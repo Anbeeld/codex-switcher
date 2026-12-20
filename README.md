@@ -153,15 +153,20 @@ the last 24 hours, excludes internal subagent sessions, and queues `Continue the
 conversations whose latest failure has the `usage_limit_exceeded` error code
 or a message beginning with “You've hit your usage limit.” It skips conversations
 already continued, completed, or cancelled, and ignores error text quoted in
-chat messages or tool output. On macOS, it also captures unfinished chats whose logs
+chat messages or tool output. On macOS and Windows, it also captures unfinished chats whose logs
 are open in the Codex process tree before closing. Chats waiting for input or approval
 are excluded, and log changes are rechecked before delivery. Explicit aborts are
-never resumed, even if emitted during shutdown. Other platforms retain quota-error
-recovery. It is off by default and requires a Codex CLI
+never resumed, even if emitted during shutdown. If Windows file ownership cannot
+be verified, Switcher reports the error before closing Codex. Platforms without
+file ownership detection retain quota-error recovery. It is off by default and requires a Codex CLI
 supporting `codex queue` and a desktop app registered for `codex://` links.
 Enable desktop reopening as well. After a successful reopen, Switcher opens each
 queued conversation and waits up to 60 seconds for its recovery message in a new turn;
-queue acceptance alone is not reported as success. The entire recovery run is capped
+queue acceptance alone is not reported as success. An interrupted active Goal resumes
+when its thread opens. For a quota-limited Goal, Switcher first reactivates the existing
+Goal through Codex's app server while Desktop is closed. Switcher checks for a new Goal
+turn and reports when it cannot verify one. Older Codex rollouts without turn
+attribution use message recovery for still-running turns. The entire recovery run is capped
 at two minutes, with live progress in the main window. Results stay visible until
 dismissed, listing every conversation that needs attention with an **Open conversation**
 button. Conversations not attempted before the limit are listed too; pending messages
@@ -174,6 +179,44 @@ restarts, so retrying opens the pending chat without adding another continuation
 Recovery receipts retain safe CLI exit-status or 10-second timeout details across retries. CLI output is not stored. Older receipts remain readable but may lack those details. User-created forks remain eligible for recovery.
 This flow applies to switches through the main window that close and reopen Codex;
 tray-only switches and switches made while Codex is already closed do not run it.
+
+## Automatic account switching
+
+Enable **Auto-switch when quota runs out or sign-in fails** in Settings. It is
+off by default. While desktop Switcher is running, it checks once a minute and
+also checks when the active account reports an authentication failure. Quota
+is exhausted at 100% of either reported usage window. Accounts with available
+credits are still usable. Unknown quota and service outages leave the current
+account selected.
+
+Switcher uses the saved sort setting from **Other Accounts**. It starts at the
+top of the sorted list and picks the first ChatGPT account with confirmed
+capacity. It skips API-key accounts and rechecks the source before acting so a
+manual switch, quota reset, or restored sign-in cancels the decision. Logins that
+need renewal are excluded from auto-switch. Other failed accounts are checked
+with increasing delays and rejoin when a passive usage check succeeds. Automatic
+checks never refresh OAuth credentials, and saved accounts remain available for
+manual renewal.
+
+When every active Codex session is a supported desktop app, enabling this setting
+permits automatically closing, switching, and reopening without the manual
+confirmation dialog, even when manual reopening is disabled, and preserves
+conversation recovery when **Auto-resume interrupted conversations after switching**
+is enabled. Closing is graceful unless **Force close** was explicitly selected in
+Settings. Unsaved work may be lost. If Codex is already closed, only the account
+changes. If any non-desktop session (such as a terminal CLI session) is also
+running, automatic switching pauses and leaves all running processes alone.
+
+The main window shows monitoring, no-capacity, success, and failure status, with a
+**Turn off auto-switch** button. A five-minute cooldown applies to quota
+switches after a successful switch and to all automatic switching after a switch
+fails. Sign-in failures can trigger a switch during the quota cooldown. Switcher
+serializes checks and switches from the main window. Turning off cancels checks
+before closing starts. An already-started close/switch/reopen sequence finishes.
+Quota requests time out after 15 seconds. Quitting Switcher stops monitoring.
+On macOS 14+, background suspension is disabled for the
+main window so tray mode can keep monitoring. Hidden-window timing on older macOS
+and Windows is platform-dependent and has not been runtime-verified.
 
 ## macOS Dock and Menu Bar Mode
 

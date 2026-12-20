@@ -1,4 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AutoSwitchPool } from "./lib/quotaAutoSwitch";
+import { ACCOUNT_SORT_OPTIONS, readAccountSort, sortAccounts, writeAccountSort, type AccountSort } from "./lib/accountSort";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -8,7 +11,7 @@ import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReo
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -43,7 +46,7 @@ import {
   type AutoWarmupWindowKind,
 } from "./lib/autoWarmupPolicy";
 import { getTauriWindow } from "./lib/tauriWindow";
-import { readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState, type RecoveryProgress, type RecoveryReport } from "./lib/sessionRecovery";
+import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
 
 const AUTO_WARMUP_CHECK_INTERVAL_MS = 30 * 1000;
@@ -150,14 +153,6 @@ function isLimitFull(usedPercent: number | null | undefined): boolean {
   return usedPercent !== null && usedPercent !== undefined && usedPercent >= LIMIT_FULL_THRESHOLD;
 }
 
-function getPreferredUsedPercent(usage: UsageInfo | undefined): number | null | undefined {
-  return usage?.primary_used_percent ?? usage?.secondary_used_percent;
-}
-
-function getPreferredResetsAt(usage: UsageInfo | undefined): number | null | undefined {
-  return usage?.primary_resets_at ?? usage?.secondary_resets_at;
-}
-
 function getTimedWarmupTargets(accounts: AccountWithUsage[]): AccountWithUsage[] {
   return accounts.filter(
     (account) =>
@@ -181,6 +176,8 @@ function matchesAccountSearch(
 }
 
 function App() {
+  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
+  const autoSwitchPool = useRef<AutoSwitchPool>(new Map()).current;
   const {
     accounts,
     loading,
@@ -201,7 +198,7 @@ function App() {
     cancelOAuthLogin,
     loadMaskedAccountIds,
     saveMaskedAccountIds,
-  } = useAccounts();
+  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined);
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
@@ -252,19 +249,14 @@ function App() {
   const [accountSearchQuery, setAccountSearchQuery] = useState("");
   const [isAccountSearchOpen, setIsAccountSearchOpen] = useState(false);
   const isAccountSearchEnabled = accounts.length >= ACCOUNT_SEARCH_THRESHOLD;
-  const [otherAccountsSort, setOtherAccountsSort] = useState<
-    | "deadline_asc"
-    | "deadline_desc"
-    | "remaining_desc"
-    | "remaining_asc"
-    | "subscription_asc"
-    | "subscription_desc"
-  >("deadline_asc");
+  const [otherAccountsSort, setOtherAccountsSort] = useState(readAccountSort);
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
   const [isNavMenuOpen, setIsNavMenuOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
+  const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
+  autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const forceCloseInFlightRef = useRef(false);
@@ -584,6 +576,7 @@ function App() {
   }, []);
 
   const handleSwitch = async (accountId: string) => {
+    if (autoSwitcher.inFlight.current || forceCloseInFlightRef.current) return;
     try {
       setSwitchingId(accountId);
       const latestProcessInfo = await checkProcesses();
@@ -716,7 +709,7 @@ function App() {
       unlisten = await listen<SwitchAccountBlockedPayload>(
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
-          if (forceCloseInFlightRef.current) return;
+          if (forceCloseInFlightRef.current || autoSwitcher.inFlight.current) return;
           const latestProcessInfo = await checkProcesses();
           const accountId = event.payload?.accountId;
 
@@ -842,7 +835,7 @@ function App() {
         } : null,
         async (token) => {
           try {
-            await invokeBackend("reopen_closed_codex_desktop", { token });
+            await invokeBackend("reopen_closed_codex_desktop", { token, recoverGoals: preparedRecoveryCount > 0 });
             reopened = true;
             showWarmupToast(accountId ? "Account switched. Codex desktop reopened." : "Codex desktop reopened.");
           } catch (err) {
@@ -850,26 +843,17 @@ function App() {
           }
         },
       );
-      if (preparedRecoveryCount > 0 && reopened) {
-        setRecoveryState({ status: "running", progress: { completed: 0, total: preparedRecoveryCount, current_session_id: null } });
-        let acceptingProgress = true;
-        try {
-          const { Channel } = await import("@tauri-apps/api/core");
-          const onProgress = new Channel<RecoveryProgress>((progress) => {
-            if (acceptingProgress) setRecoveryState({ status: "running", progress });
-          });
-          const report = await invokeBackend<RecoveryReport>("resume_codex_session_recovery", { onProgress });
-          acceptingProgress = false;
-          setRecoveryState({ status: "complete", report });
-        } catch (err) {
-          acceptingProgress = false;
-          setRecoveryState({ status: "error", message: `Account switched, but auto-resume failed: ${formatWarmupError(err)}` });
-        }
-      } else if (preparedRecoveryCount > 0) {
-        await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
-      } else if (accountId && autoResumeSessions && reopened) {
-        setRecoveryState({ status: "complete", report: { resumed: [], skipped: [], failed: [], timed_out: false } });
-      }
+      const recoveryCount = preparedRecoveryCount;
+      preparedRecoveryCount = 0;
+      await finishSessionRecovery({
+        preparedCount: recoveryCount,
+        reopened,
+        enabled: autoResumeSessions,
+        hasAccountSwitch: !!accountId,
+        invoke: invokeBackend,
+        onStateChange: setRecoveryState,
+        formatError: formatWarmupError,
+      });
       if (shouldReopen && !result.reopenToken) {
         showWarmupToast("No closed desktop app could be identified for reopening. Open Codex manually.", true);
       }
@@ -885,6 +869,67 @@ function App() {
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
       void checkProcesses();
+    }
+  };
+
+  const sortedOtherAccounts = useMemo(
+    () => sortAccounts(accounts.filter(account => !account.is_active), otherAccountsSort),
+    [accounts, otherAccountsSort],
+  );
+
+  const autoSwitcher = useQuotaAutoSwitch({
+    enabled: autoSwitchEnabled,
+    accounts,
+    candidateOrder: sortedOtherAccounts.map(account => account.id),
+    pool: autoSwitchPool,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
+    switchAccount: async (target, sourceId, reopen) => {
+      if (reopen) {
+        if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
+        forceCloseInFlightRef.current = true;
+        setIsCompletingForceClose(true);
+        try {
+          await runAutomaticDesktopSwitch({
+            accountId: target.id,
+            sourceId,
+            forceClose: codexClose.preference === "force",
+            autoResumeSessions,
+            isAutoSwitchEnabled: () => autoSwitchEnabledRef.current,
+            invoke: invokeBackend,
+            closeProcesses: closeCodexProcesses,
+            switchAccount: async (accountId, expectedActiveId) => {
+              setSwitchingId(accountId);
+              await switchAccount(accountId, expectedActiveId);
+            },
+            onRecoveryStateChange: setRecoveryState,
+            showToast: showWarmupToast,
+            formatError: formatWarmupError,
+          });
+        } finally {
+          setSwitchingId(null);
+          setIsCompletingForceClose(false);
+          forceCloseInFlightRef.current = false;
+          void checkProcesses();
+        }
+      } else {
+        setSwitchingId(target.id);
+        try {
+          const current = await invokeBackend<AccountInfo | null>("get_active_account_info");
+          if (current?.id !== sourceId) throw new Error("The active account changed before switching");
+          if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
+          await switchAccount(target.id, sourceId);
+        } finally { setSwitchingId(null); }
+      }
+    },
+  });
+
+  const saveAutoSwitchEnabled = (enabled: boolean) => {
+    try {
+      window.localStorage.setItem(AUTO_SWITCH_STORAGE_KEY, String(enabled));
+      autoSwitchEnabledRef.current = enabled;
+      setAutoSwitchEnabled(enabled);
+    } catch (error) {
+      showWarmupToast(`Could not save auto-switch preference: ${formatWarmupError(error)}`, true);
     }
   };
 
@@ -1037,7 +1082,7 @@ function App() {
         const window = getDueAutoWarmupForAccount(accountId, freshUsage);
         if (!window) return;
 
-        await warmupAccount(accountId);
+        await warmupAccount(accountId, true);
         markSuccessfulWarmup(accountId, Date.now(), window);
         const modeLabel = window.kind === "session" ? "5h" : "weekly";
         showWarmupToast(`Auto ${modeLabel} warm-up sent for ${accountName}`);
@@ -1168,7 +1213,7 @@ function App() {
       let failed = 0;
       for (const account of targets) {
         try {
-          await warmupAccount(account.id);
+          await warmupAccount(account.id, true);
           markSuccessfulWarmup(account.id, warmedAt);
           warmed += 1;
         } catch (err) {
@@ -1377,90 +1422,6 @@ function App() {
     ? "Close and switch account"
     : "Close Codex";
 
-  const sortedOtherAccounts = useMemo(() => {
-    const getResetDeadline = (resetAt: number | null | undefined) =>
-      resetAt ?? Number.POSITIVE_INFINITY;
-
-    const getSubscriptionDeadline = (expiresAt: string | null | undefined) => {
-      if (!expiresAt) return null;
-      const timestamp = new Date(expiresAt).getTime();
-      return Number.isNaN(timestamp) ? null : timestamp;
-    };
-
-    const compareOptionalNumber = (
-      aValue: number | null,
-      bValue: number | null,
-      direction: "asc" | "desc"
-    ) => {
-      if (aValue === null && bValue === null) return 0;
-      if (aValue === null) return 1;
-      if (bValue === null) return -1;
-      return direction === "asc" ? aValue - bValue : bValue - aValue;
-    };
-
-    const getRemainingPercent = (usedPercent: number | null | undefined) => {
-      if (usedPercent === null || usedPercent === undefined) {
-        return Number.NEGATIVE_INFINITY;
-      }
-      return Math.max(0, 100 - usedPercent);
-    };
-
-    return [...otherAccounts].sort((a, b) => {
-      if (
-        otherAccountsSort === "subscription_asc" ||
-        otherAccountsSort === "subscription_desc"
-      ) {
-        const subscriptionDiff = compareOptionalNumber(
-          getSubscriptionDeadline(a.subscription_expires_at),
-          getSubscriptionDeadline(b.subscription_expires_at),
-          otherAccountsSort === "subscription_asc" ? "asc" : "desc"
-        );
-        if (subscriptionDiff !== 0) return subscriptionDiff;
-
-        const deadlineDiff =
-          getResetDeadline(getPreferredResetsAt(a.usage)) -
-          getResetDeadline(getPreferredResetsAt(b.usage));
-        if (deadlineDiff !== 0) return deadlineDiff;
-
-        const remainingDiff =
-          getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-          getRemainingPercent(getPreferredUsedPercent(a.usage));
-        if (remainingDiff !== 0) return remainingDiff;
-
-        return a.name.localeCompare(b.name);
-      }
-
-      if (otherAccountsSort === "deadline_asc" || otherAccountsSort === "deadline_desc") {
-        const deadlineDiff =
-          getResetDeadline(getPreferredResetsAt(a.usage)) -
-          getResetDeadline(getPreferredResetsAt(b.usage));
-        if (deadlineDiff !== 0) {
-          return otherAccountsSort === "deadline_asc" ? deadlineDiff : -deadlineDiff;
-        }
-        const remainingDiff =
-          getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-          getRemainingPercent(getPreferredUsedPercent(a.usage));
-        if (remainingDiff !== 0) return remainingDiff;
-        return a.name.localeCompare(b.name);
-      }
-
-      const remainingDiff =
-        getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-        getRemainingPercent(getPreferredUsedPercent(a.usage));
-      if (otherAccountsSort === "remaining_desc" && remainingDiff !== 0) {
-        return remainingDiff;
-      }
-      if (otherAccountsSort === "remaining_asc" && remainingDiff !== 0) {
-        return -remainingDiff;
-      }
-      const deadlineDiff =
-        getResetDeadline(getPreferredResetsAt(a.usage)) -
-        getResetDeadline(getPreferredResetsAt(b.usage));
-      if (deadlineDiff !== 0) return deadlineDiff;
-      return a.name.localeCompare(b.name);
-    });
-  }, [otherAccounts, otherAccountsSort]);
-
   const normalizedAccountSearchQuery = isAccountSearchEnabled
     ? accountSearchQuery.trim().toLowerCase()
     : "";
@@ -1567,7 +1528,7 @@ function App() {
                             setPendingSwitchAccountId(null);
                             setForceCloseConfirmOpen(true);
                           }}
-                          disabled={isForceClosingCodex}
+                          disabled={isForceClosingCodex || autoSwitcher.busy}
                           className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
                           title="Close running Codex processes"
                         >
@@ -1861,6 +1822,15 @@ function App() {
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+        {autoSwitchEnabled && (
+          <section aria-label="Automatic account switching" className="mb-4 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-900">
+            <div className="flex justify-between gap-4">
+              <h2 className="font-semibold">Automatic account switching</h2>
+              <button onClick={() => saveAutoSwitchEnabled(false)} className="underline">Turn off auto-switch</button>
+            </div>
+            <p role="status" className="mt-2 text-gray-600 dark:text-gray-300">{autoSwitcher.status}</p>
+          </section>
+        )}
         {recoveryState && (
           <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
         )}
@@ -1970,7 +1940,7 @@ function App() {
                     }
                     onRename={(newName) => renameAccount(activeAccount.id, newName)}
                     switching={switchingId === activeAccount.id}
-                    switchDisabled={switchingId !== null || isForceClosingCodex}
+                    switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
                     codexRunning={hasRunningProcesses ?? false}
                     warmingUp={
                       isWarmingAll ||
@@ -2012,33 +1982,20 @@ function App() {
                       <select
                         id="other-accounts-sort"
                         value={otherAccountsSort}
-                        onChange={(e) =>
-                          setOtherAccountsSort(
-                            e.target.value as
-                              | "deadline_asc"
-                              | "deadline_desc"
-                              | "remaining_desc"
-                              | "remaining_asc"
-                              | "subscription_asc"
-                              | "subscription_desc"
-                          )
-                        }
+                        onChange={(e) => {
+                          const sort = e.target.value as AccountSort;
+                          setOtherAccountsSort(sort);
+                          try {
+                            writeAccountSort(sort);
+                          } catch (error) {
+                            showWarmupToast(`Could not save account sort: ${formatWarmupError(error)}`, true);
+                          }
+                        }}
                         className="appearance-none font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
                       >
-                        <option value="deadline_asc">Reset: earliest to latest</option>
-                        <option value="deadline_desc">Reset: latest to earliest</option>
-                        <option value="remaining_desc">
-                          % remaining: highest to lowest
-                        </option>
-                        <option value="remaining_asc">
-                          % remaining: lowest to highest
-                        </option>
-                        <option value="subscription_asc">
-                          Expiry: earliest to latest
-                        </option>
-                        <option value="subscription_desc">
-                          Expiry: latest to earliest
-                        </option>
+                        {ACCOUNT_SORT_OPTIONS.map(({ value, label }) => (
+                          <option key={value} value={value}>{label}</option>
+                        ))}
                       </select>
                       <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-500 dark:text-gray-400">
                         <svg
@@ -2067,7 +2024,7 @@ function App() {
                       }
                       onRename={(newName) => renameAccount(account.id, newName)}
                       switching={switchingId === account.id}
-                      switchDisabled={switchingId !== null || isForceClosingCodex}
+                      switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
                       codexRunning={hasRunningProcesses ?? false}
                       warmingUp={
                         isWarmingAll ||
@@ -2130,6 +2087,8 @@ function App() {
           onClosePreferenceChange={saveCodexClosePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}
+          autoSwitchEnabled={autoSwitchEnabled}
+          onAutoSwitchEnabledChange={saveAutoSwitchEnabled}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
@@ -2156,11 +2115,11 @@ function App() {
                 ) : (
                   <>
                     <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={codexClose.forceClose} onChange={(event) => codexClose.setForceClose(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-red-600" />
+                      <input type="checkbox" checked={codexClose.forceClose} onChange={(event) => codexClose.setForceClose(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-red-600" />
                       Force close Codex
                     </label>
                     <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={codexClose.remember} onChange={(event) => codexClose.setRemember(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={codexClose.remember} onChange={(event) => codexClose.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Remember this selection
                     </label>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
@@ -2193,11 +2152,11 @@ function App() {
                 ) : desktopReopen.available ? (
                   <>
                     <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={desktopReopen.reopen} onChange={(event) => desktopReopen.setReopen(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={desktopReopen.reopen} onChange={(event) => desktopReopen.setReopen(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Reopen Codex desktop after close
                     </label>
                     <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={desktopReopen.remember} onChange={(event) => desktopReopen.setRemember(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={desktopReopen.remember} onChange={(event) => desktopReopen.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Remember this selection
                     </label>
                     <p className="text-xs text-gray-500 dark:text-gray-400">You can change this later in Settings. Terminal and IDE sessions will not reopen.</p>
@@ -2239,7 +2198,7 @@ function App() {
                   setPendingSwitchAccountId(null);
                   setForceCloseConfirmOpen(false);
                 }}
-                disabled={isForceClosingCodex}
+                disabled={isForceClosingCodex || autoSwitcher.busy}
                 className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
               >
                 Cancel

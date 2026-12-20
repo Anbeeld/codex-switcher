@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub(super) struct RunningTurn {
     offset: u64,
+    pub(super) goal: bool,
 }
 
+#[cfg(not(windows))]
 pub(super) async fn open_rollouts() -> Result<HashSet<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -47,9 +49,71 @@ pub(super) async fn open_rollouts() -> Result<HashSet<PathBuf>, String> {
         }
         Ok(parse_open_rollouts(&inventory))
     }
-    // Other platforms retain quota-error recovery until live ownership is available.
+    // Platforms without a file-owner lookup retain quota-error recovery.
     #[cfg(not(target_os = "macos"))]
     Ok(HashSet::new())
+}
+
+#[cfg(windows)]
+pub(super) fn windows_rollout_owners(path: &Path) -> std::io::Result<Vec<u32>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::RestartManager::{
+        RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+        RM_PROCESS_INFO,
+    };
+
+    struct Session(u32);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns a successfully initialized Restart Manager session.
+            unsafe { RmEndSession(self.0) };
+        }
+    }
+
+    let mut handle = 0;
+    let mut key = [0; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: the output handle and session-key buffer are valid and sufficiently sized.
+    let result = unsafe { RmStartSession(&mut handle, 0, key.as_mut_ptr()) };
+    if result != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(result as i32));
+    }
+    let session = Session(handle);
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Each query registers one path because Restart Manager returns owners for the
+    // entire resource set, without identifying which resource matched each process.
+    // SAFETY: the path is NUL-terminated and zero-count arrays use null pointers.
+    let result =
+        unsafe { RmRegisterResources(session.0, 1, &wide_path.as_ptr(), 0, null(), 0, null()) };
+    if result != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(result as i32));
+    }
+    let mut needed = 0;
+    let mut reasons = 0;
+    let mut processes = Vec::<RM_PROCESS_INFO>::new();
+    for _ in 0..3 {
+        let mut count = processes.len() as u32;
+        let buffer = if processes.is_empty() {
+            null_mut()
+        } else {
+            processes.as_mut_ptr()
+        };
+        // SAFETY: all outputs are initialized and the buffer holds count entries.
+        let result = unsafe { RmGetList(session.0, &mut needed, &mut count, buffer, &mut reasons) };
+        match result {
+            ERROR_SUCCESS => {
+                return Ok(processes
+                    .iter()
+                    .take(count as usize)
+                    .map(|info| info.Process.dwProcessId)
+                    .collect());
+            }
+            ERROR_MORE_DATA => processes.resize(needed as usize, RM_PROCESS_INFO::default()),
+            error => return Err(std::io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(ERROR_MORE_DATA as i32))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -67,6 +131,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
     let offset = file.metadata().ok()?.len();
     let lines = BufReader::new(file.take(offset)).lines();
     let mut active = false;
+    let mut goal = false;
     let mut waiting = HashSet::new();
     for line in lines {
         let value: Value = serde_json::from_str(&line.ok()?).ok()?;
@@ -75,6 +140,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
             match payload["type"].as_str() {
                 Some("task_started" | "turn_started") => {
                     active = true;
+                    goal = payload["turn_attribution"]["turn_trigger"] == "goal";
                     waiting.clear();
                 }
                 Some("task_complete" | "turn_failed" | "turn_aborted" | "error") => active = false,
@@ -115,7 +181,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
             }
         }
     }
-    (active && waiting.is_empty()).then_some(RunningTurn { offset })
+    (active && waiting.is_empty()).then_some(RunningTurn { offset, goal })
 }
 
 pub(super) fn still_interrupted(path: &Path, snapshot: &RunningTurn) -> bool {
