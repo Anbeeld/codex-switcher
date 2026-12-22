@@ -334,6 +334,7 @@ pub async fn reopen_closed_codex_desktop(
     token: String,
     recover_goals: Option<bool>,
     expected_account_id: Option<String>,
+    keep_minimized: Option<bool>,
 ) -> Result<(), String> {
     let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     let desktops = take_desktops(
@@ -368,23 +369,29 @@ pub async fn reopen_closed_codex_desktop(
     }).await.map_err(|e| e.to_string())??;
     drop(auth_guard);
     #[cfg(windows)]
-    tokio::task::spawn_blocking(move || restore_window_placements(&desktops, &running))
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        restore_window_placements(&desktops, &running, keep_minimized.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     #[cfg(not(windows))]
-    let _ = (desktops, running);
+    let _ = (desktops, running, keep_minimized);
     Ok(())
 }
 
 #[cfg(windows)]
-fn restore_window_placements(desktops: &[CapturedDesktop], running: &[CapturedDesktop]) {
+fn restore_window_placements(
+    desktops: &[CapturedDesktop],
+    running: &[CapturedDesktop],
+    keep_minimized: bool,
+) {
     let placements = desktops.iter().filter_map(|desktop| {
         let placement = desktop.window_placement?;
         let reopened = running
             .iter()
             .find(|reopened| reopened.target == desktop.target)?;
         match WindowProcess::open(reopened.pid, &reopened.windows_executable) {
-            Ok(process) => Some((process, placement)),
+            Ok(process) => Some((process, placement.for_reopen(keep_minimized))),
             Err(error) => {
                 eprintln!("Could not identify the reopened Codex window process: {error}");
                 None
@@ -483,6 +490,7 @@ mod tests {
         let mut reopen = std::pin::pin!(reopen_closed_codex_desktop(
             "unknown".into(),
             Some(true),
+            None,
             None
         ));
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)

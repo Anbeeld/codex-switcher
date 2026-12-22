@@ -518,14 +518,23 @@ function desktopFixture() {
   return { options, events, states, reopenArgs, run: () => runAutomaticDesktopSwitch(options) };
 }
 
-test("automatic desktop switch preserves recovery after a committed switch", async () => {
+test("automatic desktop switch preserves recovery after a committed switch", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: { getItem: (key: string) => key === "desktop-reopen-keep-minimized" ? "true" : null } },
+  });
   const f = desktopFixture();
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.events, [
     "prepare_codex_session_recovery", "validate", "close:true:false:true", "validate",
     "switch", "reopen_closed_codex_desktop", "get_auto_switch_source", "resume_codex_session_recovery",
   ]);
-  assert.deepEqual(f.reopenArgs, [{ token: "reopen-1", recoverGoals: true, expectedAccountId: "target" }]);
+  assert.deepEqual(f.reopenArgs, [{ token: "reopen-1", keepMinimized: true, recoverGoals: true, expectedAccountId: "target" }]);
   assert.deepEqual(f.states, [
     { status: "running", progress: { completed: 0, total: 2, current_session_id: null } },
     { status: "running", progress: { completed: 1, total: 2, current_session_id: "s1" } },
@@ -537,7 +546,7 @@ test("a tray switch before the desktop is back is kept and stops conversation re
   const f = desktopFixture();
   f.options.accountId = "original-target";
   const result = await f.run();
-  assert.deepEqual(f.reopenArgs, [{ token: "reopen-1", recoverGoals: true, expectedAccountId: "original-target" }]);
+  assert.deepEqual(f.reopenArgs, [{ token: "reopen-1", keepMinimized: false, recoverGoals: true, expectedAccountId: "original-target" }]);
   assert.equal(result.switched, true);
   assert.match(result.message, /active account changed/);
   assert.equal(f.events.at(-1), "cancel_codex_session_recovery");
@@ -589,6 +598,7 @@ test("a remaining helper blocks activation even when the desktop root exited", a
   const result = await f.run();
   assert.equal(result.switched, false);
   assert.match(result.message, /Codex reopened/);
+  assert.deepEqual(f.reopenArgs, [{ token: "reopen-1", keepMinimized: false }]);
   assert.deepEqual(f.events, [
     "prepare_codex_session_recovery", "validate", "close:true:false:true",
     "reopen_closed_codex_desktop", "cancel_codex_session_recovery",

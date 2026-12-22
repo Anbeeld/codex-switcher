@@ -1,5 +1,6 @@
 import type { AccountInfo, CodexProcessInfo, UsageInfo } from "../types";
 import { usageAuthFailure } from "./usageError.ts";
+import { desktopReopenArgs } from "./desktopReopen.ts";
 import { finishSessionRecovery, type RecoveryProgress, type RecoveryState } from "./sessionRecovery.ts";
 
 export const AUTO_SWITCH_STORAGE_KEY = "auto-switch-exhausted-codex-account";
@@ -441,8 +442,8 @@ export async function runAutomaticDesktopSwitch(options: {
     const ticket = token;
     token = null;
     if (ticket) await invoke("reopen_closed_codex_desktop", activation === "committed"
-      ? { token: ticket, recoverGoals: count > 0, expectedAccountId: options.accountId }
-      : { token: ticket });
+      ? { ...desktopReopenArgs(ticket), recoverGoals: count > 0, expectedAccountId: options.accountId }
+      : desktopReopenArgs(ticket));
   };
   try {
     requireEnabled();

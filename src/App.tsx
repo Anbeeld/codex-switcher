@@ -7,7 +7,7 @@ import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
-import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReopen";
+import { desktopReopenArgs, finishForceClose, type DesktopReopenPreference } from "./lib/desktopReopen";
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
@@ -870,7 +870,11 @@ function App() {
         } : null,
         async (token) => {
           try {
-            await invokeBackend("reopen_closed_codex_desktop", { token, recoverGoals: preparedRecoveryCount > 0, expectedAccountId: accountId });
+            await invokeBackend("reopen_closed_codex_desktop", {
+              ...desktopReopenArgs(token),
+              recoverGoals: preparedRecoveryCount > 0,
+              expectedAccountId: accountId,
+            });
             reopened = true;
             showWarmupToast(accountId ? "Account switched. Codex desktop reopened." : "Codex desktop reopened.");
           } catch (err) {
