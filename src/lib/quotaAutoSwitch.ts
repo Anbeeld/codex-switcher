@@ -406,8 +406,8 @@ export async function checkQuotaAutoSwitch({
     return outcome;
   }
   return result(authFailed
-    ? "The active account's sign-in is unavailable. No other account has confirmed capacity."
-    : "No other account has confirmed available quota. Checking again next minute.");
+    ? "The active account's sign-in is unavailable. No other eligible account has confirmed capacity."
+    : "No other eligible account has confirmed available quota. Checking again next minute.");
 }
 
 export async function runAutomaticDesktopSwitch(options: {
