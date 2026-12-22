@@ -103,7 +103,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
 
     #[cfg(target_os = "macos")]
     {
-        let names = super::read_unix_process_names();
+        let names = super::read_unix_process_names().map_err(|e| e.to_string())?;
         for &pid in pids {
             let output = super::Command::new("ps")
                 .args(["-p", &pid.to_string(), "-o", "command="])
@@ -347,7 +347,7 @@ pub async fn reopen_closed_codex_desktop(
         let matches_target = match expected_account_id {
             None => true,
             Some(expected) => {
-                matches!(crate::commands::get_live_active_account_info().await, Ok(Some(active)) if active.id == expected)
+                matches!(crate::commands::get_active_account_info().await, Ok(Some(active)) if active.id == expected)
             }
         };
         if matches_target {
@@ -368,7 +368,7 @@ pub async fn reopen_closed_codex_desktop(
             &desktops,
             Duration::from_secs(20),
             || {
-                let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+                let pids = super::find_codex_processes().map_err(|e| e.to_string())?.desktop_pids;
                 capture_desktops(&pids)
             },
         ).ok_or_else(|| "Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".to_string())?;
@@ -642,7 +642,7 @@ mod tests {
     #[test]
     #[ignore = "Read-only inspection of live desktop processes; run explicitly"]
     fn inspect_live_desktop_targets() {
-        let (pids, _) = super::super::find_codex_processes().unwrap();
+        let pids = super::super::find_codex_processes().unwrap().desktop_pids;
         let desktops = capture_desktops(&pids).unwrap();
         for desktop in &desktops {
             println!("Desktop PID {}: {:?}", desktop.pid, desktop.target);
