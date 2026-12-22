@@ -56,7 +56,7 @@ function fixture(options: {
     calls.push(`${command}:${args?.accountId ?? ""}`);
     let value: unknown;
     const activeId = options.activeId ?? "source";
-    if (command === "get_active_account_info") value = account(options.changed && activeReads++ > 0 ? "other" : activeId);
+    if (command === "get_live_active_account_info") value = account(options.changed && activeReads++ > 0 ? "other" : activeId);
     else if (command === "list_accounts") {
       value = [account("before"), account("source"), account("api", true), account("bad"), {
         ...account("next"),
@@ -70,14 +70,11 @@ function fixture(options: {
       if (id === "bad") throw new Error("Expired credentials");
       value = (id === activeId && options.sourceUsage ? options.sourceUsage(sourceReads++) : options.quotas?.[id]) ??
         (id === activeId ? usage(options.reset && sourceReads++ > 0 ? 0 : 100) : usage(0));
-    } else if (command === "check_codex_processes") {
-      const count = options.processCount ?? (options.running ? 1 : 0);
-      value = { count, can_switch: count === 0 };
     } else if (command === "get_codex_reopen_info") {
       value = {
         supported: !options.unsupported,
         desktop_count: options.desktopCount ?? (options.unsupported ? 0 : 1),
-        ...(options.activeCount !== undefined ? { active_count: options.activeCount } : {}),
+        active_count: options.activeCount ?? options.processCount ?? (options.running ? 1 : 0),
       };
     } else throw new Error(command);
     return value as T;
@@ -123,7 +120,7 @@ test("quota and sign-in checks monitor an opted-out source but skip opted-out de
 test("excluding all destinations also prevents fallback to unranked accounts", async () => {
   const f = fixture({ candidateOrder: ["next"], excludedAccountIds: new Set(["next", "before", "bad"]) });
   assert.equal((await f.run()).switched, false);
-  assert.deepEqual(f.calls, ["get_active_account_info:", "get_usage:source", "list_accounts:"]);
+  assert.deepEqual(f.calls, ["get_live_active_account_info:", "get_usage:source", "list_accounts:"]);
 });
 
 test("opted-out accounts cannot return via a due recovery probe", async () => {
@@ -189,7 +186,7 @@ test("temporary credential errors are checked again before closing Codex", async
       running: true,
     });
     assert.equal((await f.run()).switched, false);
-    assert.equal(f.calls.includes("check_codex_processes:"), false);
+    assert.equal(f.calls.includes("get_codex_reopen_info:"), false);
   }
 });
 
@@ -317,7 +314,7 @@ test("auth failover stops if the source changes or the check is cancelled", asyn
       usageErrors: { source: "Token refresh failed: refresh_token_invalidated" },
     });
     assert.equal((await f.run()).switched, false);
-    assert.equal(f.calls.includes("check_codex_processes:"), false);
+    assert.equal(f.calls.includes("get_codex_reopen_info:"), false);
   }
 });
 
@@ -326,7 +323,7 @@ test("starts at the top of the sorted list and switches without reopening when C
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.switched, ["source->before:false"]);
   assert.ok(!f.calls.includes("get_usage:next"));
-  assert.ok(!f.calls.includes("get_codex_reopen_info:"));
+  assert.ok(f.calls.includes("get_codex_reopen_info:"));
 });
 
 test("tries accounts missing from the sorted list in saved order after ranked accounts", async () => {
@@ -373,9 +370,69 @@ test("switch failures propagate to pause automatic retries rather than report su
   assert.deepEqual(f.switched, []);
 });
 
+async function failingRun(options: {
+  disableDuringPrepare?: boolean;
+  trayChoice?: boolean;
+}) {
+  const events: string[] = [];
+  const toasts: string[] = [];
+  let enabled = true;
+  let active = "source";
+  const error = await runAutomaticDesktopSwitch({
+    accountId: "next",
+    sourceId: "source",
+    forceClose: true,
+    autoResumeSessions: true,
+    isAutoSwitchEnabled: () => enabled,
+    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      events.push(command);
+      if (command === "get_live_active_account_info") return account(active) as T;
+      if (command === "prepare_codex_session_recovery") {
+        if (options.disableDuringPrepare) enabled = false;
+        return 1 as T;
+      }
+      if (command === "reopen_closed_codex_desktop") {
+        assert.equal(args?.token, "reopen-1");
+        if (options.trayChoice) active = "tray-choice";
+      }
+      return undefined as T;
+    },
+    closeProcesses: async () => {
+      events.push("close");
+      const processInfo = { count: 0, background_count: 0, can_switch: true, pids: [] } as CodexProcessInfo;
+      return { processInfo, reopenToken: "reopen-1" };
+    },
+    switchAccount: async (id) => {
+      events.push("switch");
+      active = id;
+    },
+    onRecoveryStateChange: () => { events.push("state"); },
+    showToast: (message) => { toasts.push(message); },
+    formatError: (err) => (err as Error).message,
+  }).then(() => assert.fail("must reject"), (err) => err as Error);
+  assert.ok(toasts.at(-1)?.startsWith(`Auto-switch paused: ${error.message}`));
+  assert.equal(events.filter((event) => event === "cancel_codex_session_recovery").length, 1);
+  assert.ok(!events.includes("resume_codex_session_recovery"));
+  return { events, message: error.message };
+}
+
+test("turning auto-switch off while recovery is prepared leaves Codex running", async () => {
+  const { events, message } = await failingRun({ disableDuringPrepare: true });
+  assert.match(message, /turned off before closing/);
+  assert.ok(!events.includes("close"));
+  assert.ok(!events.includes("reopen_closed_codex_desktop"));
+});
+
+test("a tray switch before the desktop is back is kept and stops conversation recovery", async () => {
+  const { events, message } = await failingRun({ trayChoice: true });
+  assert.match(message, /active account changed; interrupted conversations were not resumed/);
+  assert.equal(events.filter((event) => event === "switch").length, 1);
+});
+
 test("automatic desktop switch preserves conversation recovery when enabled and cancels on close rejection", async () => {
   const events: string[] = [];
   const states: RecoveryState[] = [];
+  let active = "source";
   await runAutomaticDesktopSwitch({
     accountId: "next",
     sourceId: "source",
@@ -384,11 +441,12 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     isAutoSwitchEnabled: () => true,
     invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
       events.push(command);
-      if (command === "get_active_account_info") return account("source") as T;
+      if (command === "get_live_active_account_info") return account(active) as T;
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
         assert.equal(args?.recoverGoals, true);
+        assert.equal(args?.expectedAccountId, "next");
         return undefined as T;
       }
       if (command === "resume_codex_session_recovery") {
@@ -404,6 +462,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     },
     switchAccount: async (targetId, expectedSourceId) => {
       events.push(`switch:${expectedSourceId}->${targetId}`);
+      active = targetId;
     },
     onRecoveryStateChange: (state) => { states.push(state); },
     showToast: () => {},
@@ -411,12 +470,13 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     createProgressChannel: async (onMessage) => onMessage,
   });
   assert.deepEqual(events, [
-    "get_active_account_info",
+    "get_live_active_account_info",
     "prepare_codex_session_recovery",
     "close:true:false:true",
-    "get_active_account_info",
+    "get_live_active_account_info",
     "switch:source->next",
     "reopen_closed_codex_desktop",
+    "get_live_active_account_info",
     "resume_codex_session_recovery",
   ]);
   assert.deepEqual(states, [
@@ -435,7 +495,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
       isAutoSwitchEnabled: () => true,
       invoke: async <T>(command: string): Promise<T> => {
         rejectedEvents.push(command);
-        if (command === "get_active_account_info") return account("source") as T;
+        if (command === "get_live_active_account_info") return account("source") as T;
         if (command === "prepare_codex_session_recovery") return 1 as T;
         if (command === "cancel_codex_session_recovery") return undefined as T;
         throw new Error(command);
@@ -452,7 +512,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     /cannot be reopened automatically/,
   );
   assert.deepEqual(rejectedEvents, [
-    "get_active_account_info",
+    "get_live_active_account_info",
     "prepare_codex_session_recovery",
     "cancel_codex_session_recovery",
   ]);
@@ -470,7 +530,7 @@ function desktopFailureFixture() {
     isAutoSwitchEnabled: () => true,
     invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
       events.push(command);
-      if (command === "get_active_account_info") return account("source") as T;
+      if (command === "get_live_active_account_info") return account("source") as T;
       if (command === "prepare_codex_session_recovery") return 1 as T;
       if (command === "cancel_codex_session_recovery") return undefined as T;
       if (command === "reopen_closed_codex_desktop") {
@@ -496,9 +556,9 @@ test("automatic switch rejection reopens only the desktop and propagates the fai
     const { options, events, messages, failure } = desktopFailureFixture();
     await assert.rejects(runAutomaticDesktopSwitch({ ...options, autoResumeSessions }), err => err === failure);
     assert.deepEqual(events, [
-      "get_active_account_info",
+      "get_live_active_account_info",
       ...(autoResumeSessions ? ["prepare_codex_session_recovery"] : []),
-      "close", "get_active_account_info", "switch",
+      "close", "get_live_active_account_info", "switch",
       ...(autoResumeSessions ? ["cancel_codex_session_recovery"] : []),
       "reopen_closed_codex_desktop", "desktop:false",
     ]);
@@ -523,11 +583,11 @@ test("failed desktop recovery preserves the switch error and never retries a con
   }
 });
 
-test("automatic recovery requires a verified close and a desktop ticket", async () => {
+test("an unverified close uses its ticket to reopen without switching or recovering", async () => {
   for (const processInfo of [null, { count: 0, background_count: 0, can_switch: true, pids: [] }]) {
     const { options, events } = desktopFailureFixture();
     options.closeProcesses = async () => ({ processInfo, reopenToken: processInfo ? null : "desktop" });
     await assert.rejects(runAutomaticDesktopSwitch(options), /no account switch was made/);
-    assert.deepEqual(events, ["get_active_account_info"]);
+    assert.deepEqual(events, ["get_live_active_account_info", ...(processInfo ? [] : ["reopen_closed_codex_desktop", "desktop:false"])]);
   }
 });

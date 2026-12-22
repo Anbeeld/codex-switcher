@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
@@ -31,7 +31,10 @@ impl StoppedSession {
     }
 
     fn should_check_goal(&self) -> bool {
-        self.running.as_ref().is_none_or(|snapshot| snapshot.goal) && self.needs_recovery()
+        match &self.running {
+            Some(snapshot) => snapshot.goal && self.needs_recovery(),
+            None => quota_failure_trigger(&self.path) == Some(true),
+        }
     }
 }
 
@@ -921,20 +924,24 @@ fn find_windows_recoverable_sessions() -> Result<Vec<StoppedSession>, String> {
 fn find_windows_recoverable_sessions_for(
     owners: &std::collections::HashSet<u32>,
 ) -> Result<Vec<StoppedSession>, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut query_budget = std::time::Duration::from_secs(5);
     let mut inventory_error = None;
     let sessions = scan_recoverable_sessions(|path| {
         if owners.is_empty() {
             return None;
         }
-        if std::time::Instant::now() >= deadline {
+        // Check the log first so idle conversations do not require a Win32 query.
+        let running = super::running_recovery::capture(path)?;
+        // Only ownership queries count: reading large finished logs must not block a switch.
+        if query_budget.is_zero() {
             inventory_error
                 .get_or_insert_with(|| "Inspecting running Windows Codex chats timed out".into());
             return None;
         }
-        // Check the log first so idle conversations do not require a Win32 query.
-        let running = super::running_recovery::capture(path)?;
-        match super::running_recovery::windows_rollout_owners(path) {
+        let started = std::time::Instant::now();
+        let owned_by = super::running_recovery::windows_rollout_owners(path);
+        query_budget = query_budget.saturating_sub(started.elapsed());
+        match owned_by {
             Ok(pids) => pids
                 .iter()
                 .any(|pid| owners.contains(pid))
@@ -1013,7 +1020,35 @@ fn recent_modified(path: &Path, now: &SystemTime) -> Option<SystemTime> {
     let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()?;
-    (now.duration_since(modified).ok()?.as_secs() <= ACTIVE_WINDOW_SECS).then_some(modified)
+    let recent = |time: &SystemTime| matches!(now.duration_since(*time), Ok(age) if age.as_secs() <= ACTIVE_WINDOW_SECS);
+    if recent(&modified) {
+        return Some(modified);
+    }
+    // Windows may keep the old modified time until Codex closes a resumed chat's log.
+    // Elsewhere the modified time is reliable, so old logs are not opened.
+    if !cfg!(any(windows, test)) {
+        return None;
+    }
+    // Events can be written while scanning, but a far-future time is a wrong clock.
+    last_event_time(path)
+        .filter(|time| *time <= *now + std::time::Duration::from_secs(60))
+        .map(|time| time.min(*now))
+        .filter(recent)
+}
+
+fn last_event_time(path: &Path) -> Option<SystemTime> {
+    // shortcut: a final record over 64 KB is not seen; read further back if that matters.
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
+        let value: Value = serde_json::from_slice(line).ok()?;
+        let time = chrono::DateTime::parse_from_rfc3339(value["timestamp"].as_str()?).ok()?;
+        Some(time.into())
+    })
 }
 
 fn session_id(path: &Path) -> Option<String> {
@@ -1040,25 +1075,34 @@ fn session_id(path: &Path) -> Option<String> {
 }
 
 fn has_usage_limit_failure(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
+    quota_failure_trigger(path).is_some()
+}
+
+// Some(true) denotes an explicitly Goal-attributed quota failure.
+fn quota_failure_trigger(path: &Path) -> Option<bool> {
+    let file = fs::File::open(path).ok()?;
     let mut read_failed = false;
     let blocked =
-        has_usage_limit_failure_lines(BufReader::new(file).lines().map_while(|line| match line {
+        quota_failure_trigger_lines(BufReader::new(file).lines().map_while(|line| match line {
             Ok(line) => Some(line),
             Err(_) => {
                 read_failed = true;
                 None
             }
         }));
-    blocked && !read_failed
+    blocked.filter(|_| !read_failed)
 }
 
-fn has_usage_limit_failure_lines<I>(lines: I) -> bool
+#[cfg(test)]
+fn has_usage_limit_failure_lines(lines: impl IntoIterator<Item = String>) -> bool {
+    quota_failure_trigger_lines(lines).is_some()
+}
+
+fn quota_failure_trigger_lines<I>(lines: I) -> Option<bool>
 where
     I: IntoIterator<Item = String>,
 {
+    let mut goal = false;
     let mut quota_stopped = false;
     for line in lines {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -1078,7 +1122,11 @@ where
             continue;
         }
         match payload["type"].as_str() {
-            Some("task_started" | "turn_started" | "user_message" | "turn_aborted") => {
+            Some("task_started" | "turn_started") => {
+                goal = payload["turn_attribution"]["turn_trigger"] == "goal";
+                quota_stopped = false;
+            }
+            Some("user_message" | "turn_aborted") => {
                 quota_stopped = false;
             }
             Some("task_complete" | "turn_failed") => {
@@ -1090,7 +1138,7 @@ where
             _ => {}
         }
     }
-    quota_stopped
+    quota_stopped.then_some(goal)
 }
 
 fn is_usage_limit_error(error: &Value) -> bool {
@@ -1109,9 +1157,6 @@ fn is_usage_limit_error(error: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has_usage_limit_failure_lines;
-    use serde_json::{json, Value};
-
     #[test]
     fn checks_recent_rollouts_newest_first_before_selecting_candidates() {
         let _fixture = crate::auth::test_support::TestHome::new();
@@ -1136,6 +1181,48 @@ mod tests {
         });
         assert!(candidates.is_empty());
         assert_eq!(checked, ["newest", "middle", "older"]);
+    }
+
+    #[test]
+    fn resumed_chats_with_an_old_modified_time_are_still_checked() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let root = crate::auth::get_codex_home().unwrap().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        for (name, last_event) in [
+            ("resumed", std::time::SystemTime::now()),
+            ("finished", two_days_ago),
+            (
+                "wrong-clock",
+                std::time::SystemTime::now() + std::time::Duration::from_secs(60 * 60),
+            ),
+        ] {
+            let path = root.join(format!("{name}.jsonl"));
+            let metadata = json!({"type":"session_meta", "payload":{"id":uuid::Uuid::new_v4()}});
+            let time = chrono::DateTime::<chrono::Utc>::from(last_event).to_rfc3339();
+            let started =
+                json!({"timestamp":time, "type":"event_msg", "payload":{"type":"task_started"}});
+            let padding = "x".repeat(70 * 1024);
+            // The last record is still being written.
+            std::fs::write(
+                &path,
+                format!("{metadata}\n{padding}\n{started}\n{{\"timestamp\":"),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(two_days_ago)
+                .unwrap();
+        }
+        let mut checked = Vec::new();
+        super::scan_session_dir(&root, |path| {
+            checked.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            None
+        });
+        assert_eq!(checked, ["resumed"]);
     }
 
     #[cfg(windows)]
@@ -1186,6 +1273,33 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(found, expected);
         drop(held_files);
+    }
+
+    use super::has_usage_limit_failure_lines;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn quota_goal_recovery_uses_only_the_last_turn_trigger() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let session = super::StoppedSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            path: home.join("quota.jsonl"),
+            running: None,
+        };
+        let turn = |trigger| {
+            event(json!({"type":"task_started","turn_attribution":{"turn_trigger":trigger}}))
+        };
+        for trigger in ["goal", "composer"] {
+            std::fs::write(
+                &session.path,
+                [turn("goal"), turn(trigger), quota_failure()].join("\n"),
+            )
+            .unwrap();
+            assert!(session.needs_recovery());
+            assert_eq!(session.should_check_goal(), trigger == "goal");
+        }
     }
 
     #[test]

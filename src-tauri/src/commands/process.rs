@@ -119,6 +119,36 @@ fn ensure_no_codex_roots(pids: &[u32]) -> Result<(), String> {
     ))
 }
 
+/// Every session an automatic switch must not disturb. Windows does not count
+/// terminal CLI sessions as active, so they are added here.
+pub(super) fn find_codex_sessions() -> Result<Vec<u32>, String> {
+    #[cfg(windows)]
+    {
+        let processes = read_windows_codex_processes().map_err(|e| e.to_string())?;
+        let (mut pids, _) = classify_windows_codex_processes(&processes);
+        pids.extend(select_windows_cli_pids(
+            &processes,
+            desktop_reopen::has_desktop_resources,
+        ));
+        pids.sort_unstable();
+        pids.dedup();
+        return Ok(pids);
+    }
+
+    #[allow(unreachable_code)]
+    find_codex_processes()
+        .map(|(pids, _)| pids)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn ensure_no_codex_sessions() -> Result<(), String> {
+    if find_codex_sessions()?.is_empty() {
+        Ok(())
+    } else {
+        Err("A Codex session is still running; automatic switch cancelled".into())
+    }
+}
+
 pub(crate) fn is_codex_running_switch_block(error: &str) -> bool {
     error.starts_with(CODEX_RUNNING_SWITCH_BLOCKED_PREFIX)
 }
@@ -152,6 +182,9 @@ fn close_codex_processes_blocking(
         force_close,
         require_all_desktops,
         || {
+            if require_all_desktops {
+                return find_codex_sessions();
+            }
             find_codex_processes()
                 .map(|(pids, _)| pids)
                 .map_err(|e| e.to_string())
@@ -421,16 +454,21 @@ pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
 #[cfg(windows)]
 pub(super) fn recovery_process_targets() -> Result<HashSet<u32>, String> {
     let processes = read_windows_codex_processes().map_err(|error| error.to_string())?;
-    let (roots, _) = classify_windows_codex_processes(&processes);
+    Ok(select_windows_recovery_targets(&processes))
+}
+
+#[cfg(any(windows, test))]
+fn select_windows_recovery_targets(processes: &[WindowsCodexProcess]) -> HashSet<u32> {
+    let (roots, _) = classify_windows_codex_processes(processes);
     let mut targets: HashSet<_> = roots.iter().copied().collect();
     for root_pid in roots {
         // Closing the Desktop root also stops its app-server descendants.
-        windows_has_descendant_matching(root_pid, &processes, |child| {
+        windows_has_descendant_matching(root_pid, processes, |child| {
             targets.insert(child.process_id);
             false
         });
     }
-    Ok(targets)
+    targets
 }
 
 #[cfg(unix)]
@@ -905,6 +943,45 @@ fn classify_windows_codex_processes(processes: &[WindowsCodexProcess]) -> (Vec<u
     (active_pids, ignored_count)
 }
 
+// A CLI has no window to tell it from a stale desktop root, so anything that is
+// not a desktop install, an IDE helper or a background server counts as a CLI.
+// Judge by executable path: the command line can hold prompt text and folders.
+#[cfg(any(windows, test))]
+fn select_windows_cli_pids(
+    processes: &[WindowsCodexProcess],
+    has_desktop_resources: impl Fn(&std::path::Path) -> bool,
+) -> Vec<u32> {
+    processes
+        .iter()
+        .filter(|process| process.name.eq_ignore_ascii_case("codex.exe"))
+        .filter(|process| {
+            let executable = match process.executable_path.trim() {
+                "" => windows_command_executable_path(&process.command_line).unwrap_or(""),
+                path => path,
+            };
+            let path = normalize_windows_path(executable);
+            !is_ide_plugin_process(&path)
+                && !path.contains("resources\\codex.exe")
+                && !path.contains("\\windowsapps\\openai.codex_")
+                && !has_desktop_resources(std::path::Path::new(executable))
+                && !is_windows_codex_server_command(&process.command_line)
+        })
+        .map(|process| process.process_id)
+        .collect()
+}
+
+// Prompts with spaces are quoted, so only look at the text outside quotes.
+// shortcut: `-C app-server` still reads as a server; parse options if that matters.
+#[cfg(any(windows, test))]
+fn is_windows_codex_server_command(command: &str) -> bool {
+    command
+        .replace("\\\"", "")
+        .split('"')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .any(|arg| matches!(arg, "app-server" | "exec-server"))
+}
+
 #[cfg(any(windows, test))]
 fn parse_windows_codex_processes(stdout: &str) -> anyhow::Result<Vec<WindowsCodexProcess>> {
     let trimmed = stdout.trim();
@@ -1335,6 +1412,77 @@ mod tests {
         ];
 
         assert_eq!(classify_windows_codex_processes(&processes), (vec![], 2));
+    }
+
+    #[test]
+    fn windows_recovery_targets_only_the_desktop_tree() {
+        let app = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\app";
+        let desktop_path = format!(r"{app}\ChatGPT.exe");
+        let server_path = format!(r"{app}\resources\codex.exe");
+        let server_command = format!(r#""{server_path}" app-server"#);
+        let cli_path = r"C:\npm\codex.exe";
+        let ide_path = r"C:\Users\test\.vscode\extensions\openai.chatgpt-1\bin\codex.exe";
+        let ide_command = format!(r#""{ide_path}" app-server"#);
+        let processes = [
+            windows_process("ChatGPT.exe", 100, 1, &desktop_path, &desktop_path, "Codex"),
+            windows_process("codex.exe", 101, 100, &server_path, &server_command, ""),
+            windows_process("codex.exe", 200, 2, cli_path, "codex.exe resume", ""),
+            windows_process("codex.exe", 300, 3, ide_path, &ide_command, ""),
+        ];
+        assert_eq!(
+            super::select_windows_recovery_targets(&processes),
+            std::collections::HashSet::from([100, 101])
+        );
+    }
+
+    #[test]
+    fn automatic_switch_counts_windows_terminal_cli_sessions() {
+        let desktop_path = r"C:\Users\test\AppData\Local\Programs\Codex\Codex.exe";
+        let desktop = windows_process("Codex.exe", 100, 1, desktop_path, desktop_path, "Codex");
+        let stale = windows_process("Codex.exe", 101, 1, desktop_path, desktop_path, "");
+        let packaged_path =
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\app\Codex.exe";
+        let packaged = windows_process("Codex.exe", 102, 1, packaged_path, packaged_path, "");
+        let cli_path = r"C:\npm\node_modules\@openai\codex\vendor\codex\codex.exe";
+        let cli = windows_process("codex.exe", 200, 2, cli_path, "codex.exe resume", "");
+        let server = windows_process("codex.exe", 201, 2, cli_path, "codex.exe app-server", "");
+        let ide_path = r"C:\Users\test\.vscode\extensions\openai.chatgpt-1\bin\codex.exe";
+        let ide = windows_process("codex.exe", 202, 2, ide_path, ide_path, "");
+        let is_desktop = |path: &std::path::Path| path == std::path::Path::new(desktop_path);
+
+        // The CLI alone does not block a manual switch, but must block an automatic one.
+        assert_eq!(
+            classify_windows_codex_processes(&[cli.clone()]),
+            (vec![], 1)
+        );
+        assert_eq!(
+            super::select_windows_cli_pids(&[cli.clone()], is_desktop),
+            vec![200]
+        );
+        assert_eq!(
+            super::select_windows_cli_pids(
+                &[desktop, stale, packaged, cli, server, ide],
+                is_desktop
+            ),
+            vec![200]
+        );
+
+        // Prompt text and folder names never hide a CLI.
+        for command in [
+            r#""C:\npm\codex.exe" "debug app-server startup""#,
+            r#""C:\npm\codex.exe" "explain \" app-server \" here""#,
+            r#"codex.exe -C C:\git\codex-switcher "fix .vscode settings""#,
+        ] {
+            let cli = windows_process("codex.exe", 300, 2, cli_path, command, "");
+            assert_eq!(
+                super::select_windows_cli_pids(&[cli], is_desktop),
+                vec![300],
+                "{command}"
+            );
+        }
+        let server_command = r#""C:\npm\codex.exe" -c "a = 1" app-server --analytics"#;
+        let server = windows_process("codex.exe", 301, 2, cli_path, server_command, "");
+        assert!(super::select_windows_cli_pids(&[server], is_desktop).is_empty());
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub struct CodexReopenInfo {
 #[tauri::command]
 pub async fn get_codex_reopen_info() -> Result<CodexReopenInfo, String> {
     tokio::task::spawn_blocking(|| {
-        let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+        let pids = super::find_codex_sessions()?;
         let desktops = capture_desktops(&pids)?;
         Ok(CodexReopenInfo {
             supported: cfg!(any(target_os = "macos", windows)),
@@ -135,11 +135,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                     windows_app_id(process.process_id, &path).map(DesktopTarget::WindowsAppId)
                 } else {
                     let executable = std::path::Path::new(&path);
-                    let has_desktop_resources = executable.parent().is_some_and(|parent| {
-                        parent.join("resources/app.asar").is_file()
-                            || parent.join("resources/app").is_dir()
-                    });
-                    (executable.is_file() && has_desktop_resources)
+                    (executable.is_file() && has_desktop_resources(executable))
                         .then(|| DesktopTarget::WindowsExecutable(path.clone()))
                 };
                 if let Some(target) = target {
@@ -154,6 +150,13 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (pids, &mut desktops);
     Ok(desktops)
+}
+
+#[cfg(windows)]
+pub(super) fn has_desktop_resources(executable: &std::path::Path) -> bool {
+    executable.parent().is_some_and(|parent| {
+        parent.join("resources/app.asar").is_file() || parent.join("resources/app").is_dir()
+    })
 }
 
 #[cfg(windows)]
@@ -330,7 +333,9 @@ fn take_desktops(
 pub async fn reopen_closed_codex_desktop(
     token: String,
     recover_goals: Option<bool>,
+    expected_account_id: Option<String>,
 ) -> Result<(), String> {
+    let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     let desktops = take_desktops(
         &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
         &token,
@@ -339,9 +344,20 @@ pub async fn reopen_closed_codex_desktop(
         tokio::task::spawn_blocking(super::ensure_codex_not_running)
             .await
             .map_err(|e| e.to_string())??;
-        crate::commands::session_recovery::reactivate_pending_goals().await;
+        let matches_target = match expected_account_id {
+            None => true,
+            Some(expected) => {
+                matches!(crate::commands::get_live_active_account_info().await, Ok(Some(active)) if active.id == expected)
+            }
+        };
+        if matches_target {
+            crate::commands::session_recovery::reactivate_pending_goals().await;
+        } else {
+            // A tray switch won the race. Reopen, but never resume on another login.
+            crate::commands::session_recovery::cancel_codex_session_recovery().await?;
+        }
     }
-    tokio::task::spawn_blocking(move || {
+    let (desktops, running) = tokio::task::spawn_blocking(move || {
         super::ensure_codex_not_running()?;
         for desktop in &desktops {
             if !launch_desktop(&desktop.target) {
@@ -356,14 +372,16 @@ pub async fn reopen_closed_codex_desktop(
                 capture_desktops(&pids)
             },
         ).ok_or_else(|| "Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".to_string())?;
-        #[cfg(windows)]
-        restore_window_placements(&desktops, &running);
-        #[cfg(not(windows))]
-        let _ = running;
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        Ok::<_, String>((desktops, running))
+    }).await.map_err(|e| e.to_string())??;
+    drop(auth_guard);
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(move || restore_window_placements(&desktops, &running))
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let _ = (desktops, running);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -453,6 +471,18 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reopening_waits_for_an_account_switch_in_progress() {
+        let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into(), None, None));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
+            .await
+            .is_err());
+        drop(tray_switch);
+        // The unknown token is refused, so no real desktop is ever launched.
+        assert!(reopen.await.unwrap_err().contains("expired"));
+    }
 
     #[test]
     fn launch_confirmation_requires_the_exact_desktop_and_handles_detection_failure() {

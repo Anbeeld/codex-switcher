@@ -205,6 +205,7 @@ function App() {
   } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined);
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
     "slim_export"
@@ -580,7 +581,8 @@ function App() {
   }, []);
 
   const handleSwitch = async (accountId: string) => {
-    if (autoSwitcher.inFlight.current || forceCloseInFlightRef.current) return;
+    if (autoSwitcher.switching.current || forceCloseInFlightRef.current) return;
+    autoSwitcher.cancelCheck();
     try {
       setSwitchingId(accountId);
       const latestProcessInfo = await checkProcesses();
@@ -713,7 +715,11 @@ function App() {
       unlisten = await listen<SwitchAccountBlockedPayload>(
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
-          if (forceCloseInFlightRef.current || autoSwitcher.inFlight.current) return;
+          if (forceCloseInFlightRef.current || autoSwitcher.switching.current) {
+            showWarmupToast("An account switch is already in progress. Try again when it finishes.", true);
+            return;
+          }
+          autoSwitcher.cancelCheck();
           const latestProcessInfo = await checkProcesses();
           const accountId = event.payload?.accountId;
 
@@ -807,6 +813,7 @@ function App() {
     const shouldReopen = desktopReopen.available && desktopReopen.reopen;
     let preparedRecoveryCount = 0;
     let reopened = false;
+    let closeStarted = false;
     setIsCompletingForceClose(true);
     try {
       if (accountId && autoResumeSessions && shouldReopen) {
@@ -822,6 +829,7 @@ function App() {
       } catch (err) {
         showWarmupToast(`Could not save close preference: ${formatWarmupError(err)}`, true);
       }
+      closeStarted = true;
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
         if (preparedRecoveryCount > 0) {
@@ -865,8 +873,12 @@ function App() {
       if (preparedRecoveryCount > 0) {
         await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
       }
-      console.error("Failed to switch account after closing Codex:", err);
-      showWarmupToast(`Switch failed after closing Codex: ${formatWarmupError(err)}`, true);
+      // The target is cleared below, so an open dialog would only close Codex.
+      setForceCloseConfirmOpen(false);
+      console.error("Failed to close Codex and switch account:", err);
+      showWarmupToast(closeStarted
+        ? `Switch failed after closing Codex: ${formatWarmupError(err)}`
+        : `Could not check running conversations, so Codex was left open and the account was not switched: ${formatWarmupError(err)}`, true);
     } finally {
       setPendingSwitchAccountId(null);
       setSwitchingId(null);
@@ -887,7 +899,7 @@ function App() {
     accounts,
     candidateOrder: sortedOtherAccounts.map(account => account.id),
     pool: autoSwitchPool,
-    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || reloginAccount !== null || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
@@ -919,7 +931,7 @@ function App() {
       } else {
         setSwitchingId(target.id);
         try {
-          const current = await invokeBackend<AccountInfo | null>("get_active_account_info");
+          const current = await invokeBackend<AccountInfo | null>("get_live_active_account_info");
           if (current?.id !== sourceId) throw new Error("The active account changed before switching");
           if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
           await switchAccount(target.id, sourceId);
@@ -939,7 +951,8 @@ function App() {
   };
 
   const toggleAutoSwitchAccount = (accountId: string) => {
-    if (autoSwitcher.inFlight.current) return;
+    if (autoSwitcher.switching.current) return;
+    autoSwitcher.cancelCheck();
     const next = new Set(autoSwitchExcludedIds);
     if (next.has(accountId)) next.delete(accountId);
     else next.add(accountId);
@@ -1948,6 +1961,7 @@ function App() {
                   </h2>
                   <AccountCard
                     account={activeAccount}
+                    onRelogin={() => setReloginAccount(activeAccount)}
                     onSwitch={() => { }}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
@@ -2036,6 +2050,7 @@ function App() {
                     <AccountCard
                       key={account.id}
                       account={account}
+                      onRelogin={() => setReloginAccount(account)}
                       onSwitch={() => handleSwitch(account.id)}
                       onWarmup={() => handleWarmupAccount(account.id, account.name)}
                       onDelete={() => handleDelete(account.id)}
@@ -2206,7 +2221,7 @@ function App() {
                         ? "Requires a supported Codex desktop app to reopen."
                         : !desktopReopen.reopen
                           ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
-                          : "Continue quota-stopped chats and, on macOS, running chats interrupted by the restart. This preference is saved in Settings."}
+                          : "Continue quota-stopped chats and, on macOS and Windows, running chats interrupted by the restart. This preference is saved in Settings."}
                   </p>
                 </div>
               )}
@@ -2295,8 +2310,11 @@ function App() {
 
       {/* Add Account Modal */}
       <AddAccountModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
+        key={reloginAccount?.id ?? (isAddModalOpen ? "add-open" : "closed")}
+        isOpen={isAddModalOpen || reloginAccount !== null}
+        reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
+        masked={reloginAccount !== null && maskedAccounts.has(reloginAccount.id)}
+        onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
         onImportFile={importFromFile}
         onStartOAuth={startOAuthLogin}
         onCompleteOAuth={completeOAuthLogin}

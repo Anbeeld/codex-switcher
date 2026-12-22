@@ -23,6 +23,8 @@ export function useQuotaAutoSwitch(options: {
   const latest = useRef(options);
   latest.current = options;
   const inFlight = useRef(false);
+  const switching = useRef(false);
+  const cancelRequested = useRef(false);
   const quotaCooldownUntil = useRef(0);
   const retrySwitchAfter = useRef(0);
   const checkNow = useRef<(() => Promise<void>) | null>(null);
@@ -30,13 +32,18 @@ export function useQuotaAutoSwitch(options: {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Monitoring quota while Codex Switcher is running.");
 
+  const cancelCheck = () => {
+    cancelRequested.current = true;
+    retrySwitchAfter.current = Math.max(retrySwitchAfter.current, Date.now() + AUTO_SWITCH_INTERVAL_MS);
+  };
+
   useEffect(() => {
     if (!options.enabled || !isTauriRuntime()) return;
     let disposed = false;
     const check = async () => {
       if (disposed || !latest.current.enabled || inFlight.current || latest.current.blocked() || Date.now() < retrySwitchAfter.current) return;
       inFlight.current = true;
-      setBusy(true);
+      cancelRequested.current = false;
       setStatus("Checking account availability…");
       let switchAttempted = false;
       try {
@@ -53,12 +60,14 @@ export function useQuotaAutoSwitch(options: {
               ]);
             } finally { if (timer) clearTimeout(timer); }
           },
-          cancelled: () => disposed || !latest.current.enabled || latest.current.blocked(),
+          cancelled: () => cancelRequested.current || disposed || !latest.current.enabled || latest.current.blocked(),
           allowQuotaSwitch: Date.now() >= quotaCooldownUntil.current,
           pool: latest.current.pool,
           candidateOrder: latest.current.candidateOrder,
           excludedAccountIds: latest.current.excludedAccountIds,
           switchAccount: async (target, sourceId, reopen, reason) => {
+            switching.current = true;
+            setBusy(true);
             switchAttempted = true;
             setStatus(reason === "auth" ? "Sign-in unavailable. Switching accounts…" : "Quota exhausted. Switching accounts…");
             await latest.current.switchAccount(target, sourceId, reopen);
@@ -75,6 +84,7 @@ export function useQuotaAutoSwitch(options: {
         }
       } finally {
         inFlight.current = false;
+        switching.current = false;
         setBusy(false);
       }
     };
@@ -111,5 +121,5 @@ export function useQuotaAutoSwitch(options: {
     if (checkActiveAccount) void checkNow.current?.();
   }, [options.accounts, options.enabled, options.pool, options.excludedAccountIds]);
 
-  return { busy, inFlight, status };
+  return { busy, switching, cancelCheck, status };
 }
