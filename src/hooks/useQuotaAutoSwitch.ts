@@ -76,9 +76,9 @@ export function useQuotaAutoSwitch(options: {
           excludedAccountIds: latest.current.excludedAccountIds,
           readUsage: latest.current.readUsage,
           allowQuotaSwitch: Date.now() >= quotaCooldownUntil.current,
+          onAttempt: () => { switchAttempted = true; },
           switchAccount: async (target, selection, reopen, reason, validate) => {
             if (cancelled()) return { switched: false, message: "Auto-switch was cancelled." };
-            switchAttempted = true;
             switching.current = true;
             setBusy(true);
             setStatus(reason === "auth" ? "Sign-in unavailable. Switching accounts…" : "Quota exhausted. Switching accounts…");

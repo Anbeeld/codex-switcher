@@ -110,9 +110,40 @@ impl CodexProcesses {
 /// Check for running Codex processes.
 #[tauri::command]
 pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
-    find_codex_processes()
+    tokio::task::spawn_blocking(find_switch_processes)
+        .await
+        .map_err(|e| e.to_string())?
         .map(CodexProcesses::info)
-        .map_err(|e| e.to_string())
+}
+
+fn find_switch_processes() -> Result<CodexProcesses, String> {
+    let scan = || find_codex_processes().map_err(|e| e.to_string());
+    // The synchronous credential guard also runs inside async commands. Let
+    // Tokio hand off other tasks during the retry, including on tray switches.
+    let inspect =
+        || recheck_independent_auth(scan, || std::thread::sleep(Duration::from_millis(200)));
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(inspect)
+        }
+        // A single-thread runtime cannot hand off work. Keep its strict guard.
+        Ok(_) => scan(),
+        Err(_) => inspect(),
+    }
+}
+
+fn recheck_independent_auth(
+    mut scan: impl FnMut() -> Result<CodexProcesses, String>,
+    wait: impl FnOnce(),
+) -> Result<CodexProcesses, String> {
+    let initial = scan()?;
+    if !initial.independent_auth {
+        return Ok(initial);
+    }
+    // A short-lived CLI can exit during preflight. Recheck once and use
+    // the entire new snapshot for both blocking and Desktop targeting.
+    wait();
+    scan()
 }
 
 pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
@@ -122,7 +153,7 @@ pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
 
 #[cfg(not(test))]
 pub(crate) fn ensure_codex_auth_idle() -> Result<(), String> {
-    let processes = find_codex_processes().map_err(|e| e.to_string())?;
+    let processes = find_switch_processes()?;
     processes.require_no_independent_auth()?;
     ensure_no_codex_roots(&processes.desktop_pids)
 }
@@ -140,7 +171,7 @@ fn ensure_no_codex_roots(pids: &[u32]) -> Result<(), String> {
 }
 
 fn find_codex_sessions() -> Result<Vec<u32>, String> {
-    let processes = find_codex_processes().map_err(|e| e.to_string())?;
+    let processes = find_switch_processes()?;
     processes.require_no_independent_auth()?;
     Ok(processes.desktop_pids)
 }
@@ -181,7 +212,7 @@ pub async fn kill_codex_processes(
             reopen_desktop.unwrap_or(false),
             force_close.unwrap_or(false),
             require_all_desktops.unwrap_or(false) || automatic_switch.is_some(),
-            || find_codex_processes().map_err(|error| error.to_string()),
+            find_switch_processes,
             desktop_reopen::capture_desktops,
             || {
                 automatic_switch
@@ -530,7 +561,7 @@ fn desktop_child_role(bundle: &str, command: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
-    let processes = find_codex_processes().map_err(|error| error.to_string())?;
+    let processes = find_switch_processes()?;
     processes.require_no_independent_auth()?;
     Ok(expand_process_targets(
         &processes.desktop_pids,
@@ -1340,6 +1371,56 @@ mod tests {
             assert!(result.killed_pids.is_empty());
             assert_eq!(result.failed_pids, vec![101]);
             assert!(result.reopen_token.is_none());
+        }
+    }
+
+    #[test]
+    fn transient_auth_blocker_uses_the_whole_fresh_snapshot() {
+        let mut scans = [true, false].into_iter();
+        let current = super::recheck_independent_auth(
+            || {
+                let independent_auth = scans.next().unwrap();
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![if independent_auth { 10 } else { 20 }],
+                    independent_auth,
+                    ..Default::default()
+                })
+            },
+            || {},
+        )
+        .unwrap();
+        current.require_no_independent_auth().unwrap();
+        let info = current.info();
+        assert_eq!(info.pids, vec![20]);
+        assert!(!info.can_switch);
+        assert!(info.blocked_reason.is_none());
+
+        super::recheck_independent_auth(
+            || Ok(super::CodexProcesses::default()),
+            || panic!("an idle snapshot needs no delay"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn persistent_auth_blocker_and_failed_scans_still_block_switching() {
+        let blocked = || {
+            Ok(super::CodexProcesses {
+                independent_auth: true,
+                ..Default::default()
+            })
+        };
+        let mut samples = [blocked(), blocked()].into_iter();
+        let current = super::recheck_independent_auth(|| samples.next().unwrap(), || {}).unwrap();
+        assert_eq!(samples.len(), 0);
+        assert!(current.require_no_independent_auth().is_err());
+        assert!(current.info().blocked_reason.is_some());
+
+        for mut samples in [
+            vec![Err("initial scan failed".to_owned())].into_iter(),
+            vec![blocked(), Err("rescan failed".to_owned())].into_iter(),
+        ] {
+            assert!(super::recheck_independent_auth(|| samples.next().unwrap(), || {}).is_err());
         }
     }
 

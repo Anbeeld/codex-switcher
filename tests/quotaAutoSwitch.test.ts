@@ -38,6 +38,10 @@ function fixture(options: {
   candidateOrder?: string[];
   excludedAccountIds?: Set<string>;
   quotas?: Record<string, UsageInfo>;
+  targetUsage?: (index: number) => UsageInfo;
+  duringUsage?: (id: string) => Promise<void>;
+  displayed?: (id: string) => AccountInfo;
+  desktop?: ReturnType<typeof desktopFixture>;
   sourceUsage?: (index: number) => UsageInfo;
   usageErrors?: Record<string, string | Error>;
   activeId?: string | null;
@@ -61,6 +65,8 @@ function fixture(options: {
   const switched: string[] = [];
   let activeReads = 0;
   let sourceReads = 0;
+  let targetReads = 0;
+  let attempts = 0;
   let now = 0;
   let cancelled = false;
   const pool: AutoSwitchPool = new Map();
@@ -84,6 +90,8 @@ function fixture(options: {
     }
     else if (command === "get_usage") {
       const id = args!.accountId as string;
+      await options.duringUsage?.(id);
+      if (id === "next" && options.targetUsage) return options.targetUsage(targetReads++) as T;
       if (options.cancelDuringUsage === id) cancelled = true;
       if (options.usageErrors && id in options.usageErrors) throw options.usageErrors[id];
       if (id === "bad") throw new Error("Expired credentials");
@@ -107,7 +115,7 @@ function fixture(options: {
   };
   const reader = createAccountUsageReader({
     context: () => ({ pool, mounted: true, observation }),
-    resolveAccount: () => undefined,
+    resolveAccount: options.displayed ?? (() => undefined),
     removalVersion: () => 0,
     started: () => {},
     published: () => {},
@@ -124,10 +132,16 @@ function fixture(options: {
     excludedAccountIds: options.excludedAccountIds ?? new Set(),
     active: () => !options.cancel && !cancelled,
     readUsage: reader,
+    onAttempt: () => { attempts++; },
     now: () => now,
     allowQuotaSwitch: options.allowQuotaSwitch,
     cancelled: () => !!options.cancel || cancelled,
     switchAccount: async (target, selection, reopen, _reason, validate) => {
+      if (options.desktop) {
+        options.desktop.options.accountId = target.id;
+        options.desktop.options.validate = validate;
+        return options.desktop.run();
+      }
       const ready = await validate();
       ready?.();
       if (options.fail) throw new Error("Close failed");
@@ -135,7 +149,7 @@ function fixture(options: {
       return { switched: true, message: "Switched" };
     },
   });
-  return { run, calls, switched, pool, readCard, setTime: (time: number) => { now = time; } };
+  return { run, calls, switched, pool, readCard, attempts: () => attempts, setTime: (time: number) => { now = time; } };
 }
 
 test("checks fresh quota, skips API keys and failed requests, selects next saved account", async () => {
@@ -474,7 +488,7 @@ test("switch failures propagate to pause automatic retries rather than report su
   assert.deepEqual(f.switched, []);
 });
 
-function desktopFixture() {
+function desktopFixture(activeId = "target") {
   const events: string[] = [];
   const states: RecoveryState[] = [];
   const reopenArgs: unknown[] = [];
@@ -487,7 +501,7 @@ function desktopFixture() {
     validate: async () => { events.push("validate"); },
     invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
       events.push(command);
-      if (command === "get_auto_switch_source") return { account: { id: "target" } } as T;
+      if (command === "get_auto_switch_source") return { account: { id: activeId } } as T;
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
@@ -796,4 +810,68 @@ test("late account metadata cannot change a card for a renewed login", async () 
   assert.deepEqual(visible, latest);
   assert.equal(applyAccountMetadata(visible, latest, { ...latest, plan_type: "pro" }).plan_type, "pro");
   assert.equal(applyAccountMetadata(visible, latest, requested), visible);
+});
+
+test("concurrent card refresh during quota or target validation retries just once", async () => {
+  for (const [id, overlap] of [["source", 1], ["source", 3], ["next", 2]] as const) {
+    let reads = 0;
+    const f = fixture({ duringUsage: async current => {
+      if (current === id && ++reads === overlap) await f.readCard(id, usage(id === "source" ? 100 : 0));
+    } });
+    assert.equal((await f.run()).switched, true);
+    assert.equal(reads, id === "source" ? 4 : 3);
+  }
+  const f = fixture({ duringUsage: async id => { await f.readCard(id, usage(0)); } });
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.filter(call => call === "get_usage:source").length, 2);
+});
+
+test("native revisions can lead displayed cards but mismatched usage is never trusted", async () => {
+  for (const matches of [true, false]) {
+    const f = fixture({
+      displayed: id => ({ ...account(id), credential_revision: "stale" }),
+      sourceUsage: () => usage(100, 0, { credential_revision: "revision-source" }),
+      targetUsage: () => usage(0, 0, { credential_revision: matches ? "revision-next" : "other" }),
+      quotas: { before: usage(100) },
+    });
+    assert.equal((await f.run()).switched, matches);
+  }
+});
+
+test("only pre-close target failures allow another destination", async () => {
+  for (const lossAt of [1, 2]) {
+    const desktop = desktopFixture("before");
+    const f = fixture({ running: true, desktop, targetUsage: n => usage(n >= lossAt ? 100 : 0) });
+    const result = await f.run();
+    assert.equal(result.switched, lossAt === 1);
+    assert.equal(f.attempts(), 1);
+    assert.equal(f.calls.includes("get_usage:before"), lossAt === 1);
+    assert.equal(desktop.events.filter(e => e.startsWith("close:")).length, 1);
+    assert.equal(desktop.events.filter(e => e === "cancel_codex_session_recovery").length, 1);
+    assert.equal(desktop.events.filter(e => e === "switch").length, lossAt === 1 ? 1 : 0);
+  }
+  const closed = fixture({ targetUsage: n => n ? usage(null, null) : usage(0) });
+  await closed.run();
+  assert.deepEqual(closed.switched, ["source->before:false"]);
+});
+
+test("a failed target recheck never falls back to an excluded account", async () => {
+  const f = fixture({
+    candidateOrder: ["next", "before"],
+    excludedAccountIds: new Set(["before"]),
+    targetUsage: n => usage(n === 0 ? 0 : 100),
+  });
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.filter(call => call === "get_usage:next").length, 2);
+  assert.ok(!f.calls.includes("get_usage:before"));
+  assert.equal(f.attempts(), 0);
+});
+
+test("preflight-only misses do not trigger the failed-switch cooldown", async () => {
+  const f = fixture({ targetUsage: n => n ? usage(100) : usage(0), quotas: { before: usage(100) } });
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.attempts(), 0);
+  const failed = fixture({ fail: true });
+  await assert.rejects(failed.run(), /Close failed/);
+  assert.equal(failed.attempts(), 1);
 });
