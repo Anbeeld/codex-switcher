@@ -44,7 +44,10 @@ type SourceObservation = {
 export type AuthFailureObservation = { current: SourceObservation | null };
 export type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 type UsageReading = { usage: UsageInfo; current: () => boolean };
-export type ReadUsage = (account: AccountInfo, invoke: Invoke, cancelled: () => boolean, probe: boolean) => Promise<UsageReading | null>;
+// Card reads (false) follow the displayed revision. Automatic probes (true)
+// and validation use native snapshots, but only probes advance retry backoff.
+type UsageMode = boolean | "validate";
+export type ReadUsage = (account: AccountInfo, invoke: Invoke, cancelled: () => boolean, probe: UsageMode) => Promise<UsageReading | null>;
 export type SwitchOutcome = { status: "committed" } | { status: "rejected" | "pending"; message: string };
 export type AutomaticSwitchSource = { account: AccountInfo; live_revision: string; terminal_auth_failure: boolean };
 export type AutoSwitchResult = { message: string; switched: boolean };
@@ -59,7 +62,10 @@ const FIRST_RECOVERY_DELAY_MS = 2 * AUTO_SWITCH_INTERVAL_MS;
 const MAX_RECOVERY_DELAY_MS = 10 * AUTO_SWITCH_INTERVAL_MS;
 export const AUTH_FAILURE_GRACE_MS = AUTO_SWITCH_INTERVAL_MS;
 
+class TargetUnavailable extends Error {}
+
 interface AutoSwitchDependencies {
+  onAttempt?: () => void;
   invoke: Invoke;
   cancelled: () => boolean;
   active: () => boolean;
@@ -186,7 +192,9 @@ export function createAccountUsageReader({
 }: UsageReaderOptions): ReadUsage {
   let next = 0;
   const latest = new Map<string, number>();
-  return async (account, invoke, cancelled, probe) => {
+  const read = async (
+    account: AccountInfo, invoke: Invoke, cancelled: () => boolean, probe: UsageMode, retry: boolean,
+  ): Promise<UsageReading | null> => {
     const version = removalVersion(account.id);
     if (version && !resolveAccount(account.id)) return null;
     const request = ++next;
@@ -203,11 +211,18 @@ export function createAccountUsageReader({
       usage = fromError(account, error);
     }
     if (!canPublish()) {
+      // A concurrent card refresh wins publication. Sample again once rather than
+      // using either the discarded response or the card's cached reading.
+      if (probe && retry && latest.get(account.id) !== request && !cancelled()
+        && context().mounted && context().pool === pool && removalVersion(account.id) === version) {
+        return read(account, invoke, cancelled, probe, false);
+      }
       if (isLatest()) discarded(account, isLatest, false);
       return null;
     }
     const displayed = resolveAccount(account.id);
-    if (displayed && displayed.credential_revision !== account.credential_revision && !probe) return null;
+    if (displayed && displayed.credential_revision !== account.credential_revision
+      && (!probe || !usage.credential_revision || usage.credential_revision !== account.credential_revision)) return null;
     resetOnSourceRecovery(observation, account, usage);
     if (usage.credential_revision && usage.credential_revision !== account.credential_revision) {
       discarded(account, canPublish, true);
@@ -225,10 +240,11 @@ export function createAccountUsageReader({
       // checked for an automatic switch, but cannot update the previous card.
       return reading;
     }
-    if (pool) observeAccountUsage(pool, account, usage, now(), probe);
+    if (pool) observeAccountUsage(pool, account, usage, now(), probe === true);
     published(account, usage, canPublish);
     return reading;
   };
+  return (account, invoke, cancelled, probe) => read(account, invoke, cancelled, probe, true);
 }
 
 function recoveryProbe(accounts: AccountInfo[], pool: AutoSwitchPool, now: number) {
@@ -249,7 +265,7 @@ function sameSource(current: AutomaticSwitchSource | null, source: AutomaticSwit
 }
 
 export async function checkQuotaAutoSwitch({
-  invoke, cancelled, active, switchAccount, pool, observation, readUsage,
+  invoke, cancelled, active, switchAccount, pool, observation, readUsage, onAttempt,
   now = () => performance.now(), allowQuotaSwitch = true,
 }: AutoSwitchDependencies): Promise<AutoSwitchResult> {
   const result = (message: string): AutoSwitchResult => ({ message, switched: false });
@@ -340,7 +356,7 @@ export async function checkQuotaAutoSwitch({
       requireConfirmedGrace();
       const current = await readSource();
       if (!sameSource(current, chatgpt)) throw new Error("The active login changed");
-      const usage = current.terminal_auth_failure ? null : await readUsage(current.account, invoke, isCancelled, false);
+      const usage = current.terminal_auth_failure ? null : await readUsage(current.account, invoke, isCancelled, "validate");
       if (isCancelled()) throw new Error("Auto-switch was cancelled");
       if (!sameSource(await readSource(), chatgpt)) throw new Error("The active login changed");
       const recheck = current.terminal_auth_failure ? "terminal"
@@ -350,6 +366,7 @@ export async function checkQuotaAutoSwitch({
         observation.current = null;
         throw new Error(authFailed ? "The active sign-in failure could not be confirmed" : "The active account's quota changed");
       }
+      return usage;
     };
     try {
       await validateSource(cancelled);
@@ -369,31 +386,41 @@ export async function checkQuotaAutoSwitch({
       }
     }
 
+    let attempted = false;
     const validate = async () => {
       const stopped = () => !active();
       if (stopped()) throw new Error("Auto-switch was cancelled");
       // Check target usage first so source health and the native generations
       // are the last checks before the disruptive operation.
-      const targetUsage = await readUsage(target, invoke, stopped, false);
+      const targetUsage = await readUsage(target, invoke, stopped, "validate");
       const requireTarget = () => {
         if (!targetUsage?.current() || accountUsageStatus(targetUsage.usage) !== "available") {
-          throw new Error("The target account no longer has confirmed capacity");
+          throw new TargetUnavailable("The target account no longer has confirmed capacity");
         }
       };
       requireTarget();
-      await validateSource(stopped);
+      const sourceReading = await validateSource(stopped);
       await invoke("preflight_auto_switch", selection);
       const requireCurrent = () => {
         if (stopped()) throw new Error("Auto-switch was cancelled");
         requireConfirmedGrace();
+        if (sourceReading && !sourceReading.current()) throw new Error("The active account's quota changed");
         requireTarget();
       };
       requireCurrent();
-      return requireCurrent;
+      return () => {
+        requireCurrent();
+        if (!attempted) onAttempt?.();
+        attempted = true;
+      };
     };
-    const outcome = await switchAccount(target, selection, reopen, authFailed ? "auth" : "quota", validate);
-    if (outcome.switched) observation.current = null;
-    return outcome;
+    try {
+      const outcome = await switchAccount(target, selection, reopen, authFailed ? "auth" : "quota", validate);
+      if (outcome.switched) observation.current = null;
+      return outcome;
+    } catch (error) {
+      if (attempted || !(error instanceof TargetUnavailable)) throw error;
+    }
   }
   return result(authFailed
     ? "The active account's sign-in is unavailable. No other account has confirmed capacity."
@@ -421,6 +448,7 @@ export async function runAutomaticDesktopSwitch(options: {
   const { forceClose, autoResumeSessions, validate, invoke, closeProcesses, switchAccount,
     onRecoveryStateChange, showToast, formatError, createProgressChannel, isAutoSwitchEnabled } = options;
   let prepared = false;
+  let closeStarted = false;
   let count = 0;
   let token: string | null = null;
   let activation: SwitchOutcome["status"] = "rejected";
@@ -442,6 +470,7 @@ export async function runAutomaticDesktopSwitch(options: {
     const beforeClose = await validate();
     requireEnabled();
     beforeClose?.();
+    closeStarted = true;
     const closed = await closeProcesses(true, forceClose, true);
     token = closed?.reopenToken ?? null;
     if (!closed?.processInfo?.can_switch || closed.processInfo.blocked_reason || closed.failedPids.length > 0) {
@@ -497,10 +526,13 @@ export async function runAutomaticDesktopSwitch(options: {
     if (prepared) {
       try {
         await invoke("cancel_codex_session_recovery");
+        prepared = false;
       } catch (cancelError) {
         message += ` Could not cancel session recovery: ${formatError(cancelError)}`;
       }
     }
+    // Only advance to another candidate before closure and after cleanup.
+    if (!closeStarted && !prepared && error instanceof TargetUnavailable) throw error;
     showToast(message, true);
     return { switched: activation === "committed", message };
   }
